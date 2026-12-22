@@ -7,7 +7,7 @@
 
 | Check | Observed result |
 |---|---|
-| Backend | 40 pytest cases passed, Ruff passed (`0` errors), uv lock verified |
+| Backend | 46 pytest cases passed (`5.10s`), Ruff passed (`0` errors), uv lock verified |
 | Frontend | TypeScript and Next.js production build passed for eight app routes (`next@15.5.12`, `recharts@3.11.3`) |
 | E2E Suite | Playwright (`@playwright/test@1.66.1`) smoke & visual regression suite passed `20/20` (`10` desktop `1280x800` + `10` mobile `390x844`) |
 | Browser | Chrome via Playwright at 1280px and 390px. Tested all eight routes, scenario, source, map modes, saved scans, watchlist, comparison, scatter selection, WebGL fallback, stale labels and recovery after an API outage |

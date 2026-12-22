@@ -130,6 +130,7 @@ def build_options_summary(
     expiry_date: str | None = None,
     chain_vol_oi_ratio: float | None = None,
     atm_iv_override_pct: float | None = None,
+    real_oi_change_pct: float | None = None,
 ) -> OptionsSummary:
     """
     Build a full Options & Futures Summary with Greeks, Max Pain, GEX, Walls, Gamma Flip & Basis.
@@ -182,6 +183,11 @@ def build_options_summary(
         cg = bsm_price_greeks(spot_price, k, t_years, r, c_iv, "C")
         pg = bsm_price_greeks(spot_price, k, t_years, r, p_iv, "P")
 
+        c_market = row.get("call_last")
+        p_market = row.get("put_last")
+        c_price = round(float(c_market), 2) if isinstance(c_market, (int, float)) and c_market > 0 else cg["price"]
+        p_price = round(float(p_market), 2) if isinstance(p_market, (int, float)) and p_market > 0 else pg["price"]
+
         # Standard dealer GEX scaling per 1% spot move
         c_gex = round(cg["gamma"] * c_oi * (spot_price**2) * 0.01, 2)
         p_gex = round(-pg["gamma"] * p_oi * (spot_price**2) * 0.01, 2)
@@ -208,8 +214,8 @@ def build_options_summary(
                 call_gex=c_gex,
                 put_gex=p_gex,
                 net_gex=net_gex,
-                call_price=cg["price"],
-                put_price=pg["price"],
+                call_price=c_price,
+                put_price=p_price,
             )
         )
 
@@ -241,10 +247,13 @@ def build_options_summary(
     put_wall_dist_pct = round((spot_price - put_wall) / safe_spot * 100.0, 2)
     gex_magnet_strike = max(strikes, key=lambda s: abs(s.net_gex)).strike if strikes else spot_price
 
-    # OI delta proxy anchored deterministically to live RVOL & spot move when exchange OI diff isn't attached
-    oi_change_pct = round((rvol - 1.0) * 6.5 * (1.0 if spot_change_pct >= -0.2 else 1.1), 2)
-    if abs(spot_change_pct) > 1.8 and rvol < 0.95:
-        oi_change_pct = -round(abs(spot_change_pct) * 1.8, 2)
+    # Use real exchange OI delta (e.g., NSE v3 changeinOpenInterest) when available; otherwise proxy from RVOL
+    if real_oi_change_pct is not None and math.isfinite(real_oi_change_pct):
+        oi_change_pct = round(real_oi_change_pct, 2)
+    else:
+        oi_change_pct = round((rvol - 1.0) * 6.5 * (1.0 if spot_change_pct >= -0.2 else 1.1), 2)
+        if abs(spot_change_pct) > 1.8 and rvol < 0.95:
+            oi_change_pct = -round(abs(spot_change_pct) * 1.8, 2)
     oi_quadrant = classify_oi_buildup(spot_change_pct, oi_change_pct)
     vol_oi_ratio = (
         round(chain_vol_oi_ratio, 2)
@@ -252,16 +261,27 @@ def build_options_summary(
         else round(max(0.15, min(8.0, 0.45 * rvol + abs(spot_change_pct) * 0.12)), 2)
     )
 
+    put_wall_desc = (
+        f"floor near {put_wall:,.0f} (Put Wall)"
+        if put_wall < spot_price
+        else f"heavy put OI at {put_wall:,.0f} (above spot — ITM hedging)"
+    )
+    call_wall_desc = (
+        f"Ceiling near {call_wall:,.0f} (Call Wall)"
+        if call_wall > spot_price
+        else f"Heavy call OI at {call_wall:,.0f} (below spot)"
+    )
+
     if regime == "POSITIVE_GAMMA_PINNING":
         eli10 = (
             f"Big options dealers act like shock absorbers around {max_pain:,.0f}. "
-            f"Ceiling near {call_wall:,.0f} (Call Wall) and floor near {put_wall:,.0f} (Put Wall). "
+            f"{call_wall_desc} and {put_wall_desc}. "
             f"PCR is {pcr:.2f} • {oi_quadrant.replace('_', ' ').title()}."
         )
     else:
         eli10 = (
             f"Negative gamma: moves can accelerate faster! "
-            f"Watch Gamma Flip at {gamma_flip:,.0f}; support at {put_wall:,.0f}, resistance at {call_wall:,.0f}. "
+            f"Watch Gamma Flip at {gamma_flip:,.0f}; {call_wall_desc.lower()}, {put_wall_desc}. "
             f"PCR is {pcr:.2f} • {oi_quadrant.replace('_', ' ').title()}."
         )
 

@@ -112,11 +112,23 @@ def detect_bellwether_shocks(
                 chart_url = f"/api/charts/{chart_path.name}"
 
         verb = "jumped" if direction == "SURGE" else "dropped"
+        peer_str = ", ".join(domino_peers[:3]) if domino_peers else "related stocks"
+        if q.symbol in ("^VIX", "^INDIAVIX"):
+            impact_line = f"Big spikes in the fear/volatility index usually pressure equities such as {peer_str}."
+        elif q.symbol in ("BZ=F", "CL=F"):
+            impact_line = f"Sharp crude oil moves ripple directly into energy, airline & paint stocks like {peer_str}."
+        elif q.symbol == "GC=F":
+            impact_line = f"Safe-haven gold moves often echo into {peer_str}."
+        elif q.symbol == "INR=X":
+            impact_line = f"Currency swings shift margins for IT exporters and fuel importers like {peer_str}."
+        elif q.symbol in ("^NSEI", "^NSEBANK", "SPY", "QQQ"):
+            impact_line = f"Broad index moves typically pull heavyweight constituents like {peer_str}."
+        else:
+            impact_line = f"Big moves in {q.sector.lower().replace('_', ' ')} leaders often ripple into {peer_str}."
         eli10 = (
             f"{q.name} ({q.symbol}) {verb} {abs(move):.2f}% "
             f"{'in five minutes' if use_burst else 'versus the previous close'} ({q.provenance.freshness_label.value}) on {q.rvol:.1f}x normal volume! "
-            f"Big moves in {q.sector.lower().replace('_', ' ')} leaders often ripple into "
-            f"{', '.join(domino_peers[:3]) if domino_peers else 'related stocks'}."
+            f"{impact_line}"
         )
 
         shocks.append(

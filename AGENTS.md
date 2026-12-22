@@ -59,7 +59,7 @@ d:\BloomLite\
 │   ├── app/learning_loop/engine.py               # Hash-chained ledger, auto evaluator, Bayes trust, gate
 │   ├── app/alerts/dispatcher.py                  # Cooldown-deduped Discord (+PNG) & SMTP email
 │   ├── app/services/hub.py & app/main.py         # Runtime orchestrator, REST API, /ws/live
-│   └── tests/                                    # 40 core, screener & P1 live-data regression cases
+│   └── tests/                                    # 46 core, screener, P1 live-data & audit regression cases
 └── frontend/                                     # Next.js 15.5.12, React 19, Tailwind v4, Recharts 3.11, Three.js, Playwright
     └── src/app/                                  # /, /screener, /gods-eye, /signals, /ipos, /derivatives, /stock/[symbol], /calibration
 ```

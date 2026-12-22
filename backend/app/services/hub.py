@@ -18,6 +18,8 @@ from app.adapters.live_feeds import (
     fetch_gdelt_middle_east_pulse,
     fetch_market_quotes,
     fetch_rss_and_sec_items,
+    headline_cluster_tokens,
+    headlines_corroborate,
 )
 from app.adapters.official_apis import fetch_all_official_telemetry
 from app.adapters.realtime_ws import tick_hub
@@ -319,16 +321,25 @@ class BloomLiteHub:
         self.official_telemetry = official
         raw_items = rss_items + gdelt_items
 
-        # Broad topic overlap is insufficient evidence of the same claim.
+        # Conservative cross-publisher clustering: independent domains sharing strong headline tokens
         now = datetime.now(UTC)
-        topic_domains: dict[str, set[str]] = {}
+        eligible_items: list[tuple[dict, set[str]]] = []
         for item in raw_items:
             published = item["published_at_utc"]
             if published is None or not 0 <= (now - published).total_seconds() <= 86400:
                 continue
-            key = item["title"].casefold().strip()
             if item["source_tier"] != SourceTier.T4_UNVERIFIED:
-                topic_domains.setdefault(key, set()).add(item["domain"])
+                eligible_items.append((item, headline_cluster_tokens(item["title"])))
+
+        def _corroborating_domains(item: dict) -> set[str]:
+            toks = headline_cluster_tokens(item["title"])
+            domains = {item["domain"]} if item["source_tier"] != SourceTier.T4_UNVERIFIED else set()
+            for other, other_toks in eligible_items:
+                if other["domain"] == item["domain"]:
+                    continue
+                if other["title"].casefold().strip() == item["title"].casefold().strip() or headlines_corroborate(toks, other_toks):
+                    domains.add(other["domain"])
+            return domains
 
         # Dedupe by raw hash
         seen_hashes: set[str] = set()
@@ -348,7 +359,7 @@ class BloomLiteHub:
                 continue
             seen_hashes.add(h)
             cps, tags, secs, mag, lat, lon = classify_event_tags(item["raw_text"])
-            cluster_domains = topic_domains.get(item["title"].casefold().strip(), set())
+            cluster_domains = _corroborating_domains(item)
             promoted_tier, ev_status = evaluate_event_status(
                 [item["source_tier"]], len(cluster_domains), has_contradiction=item.get("has_contradiction", False)
             )
@@ -378,9 +389,9 @@ class BloomLiteHub:
             event_trust[ev_id] = trust_row.posterior_trust
             sev = "CRITICAL" if mag >= 0.80 else ("HIGH" if mag >= 0.62 else ("MEDIUM" if mag >= 0.42 else "LOW"))
 
-            if ev_status == DataStatus.VERIFIED and h in self._summary_cache:
+            if ev_status in (DataStatus.VERIFIED, DataStatus.CORROBORATING) and h in self._summary_cache:
                 summ = self._summary_cache[h]
-            elif ev_status == DataStatus.VERIFIED and sev in ("CRITICAL", "HIGH") and gemini_budget > 0:
+            elif ev_status in (DataStatus.VERIFIED, DataStatus.CORROBORATING) and sev in ("CRITICAL", "HIGH") and gemini_budget > 0:
                 summ = await asyncio.to_thread(
                     summarize_with_gemini_guarded,
                     reserve_call=reserve_call,

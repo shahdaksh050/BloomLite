@@ -285,6 +285,7 @@ async def derivatives(symbol: str, days_to_expiry: int = Query(14, ge=1, le=90))
         expiry_date=live_chain["expiry_date"] if live_chain else None,
         chain_vol_oi_ratio=live_chain["vol_oi_ratio"] if live_chain else None,
         atm_iv_override_pct=live_chain["atm_iv_pct"] if live_chain else None,
+        real_oi_change_pct=live_chain.get("oi_change_pct") if live_chain else None,
     )
     return {
         **summary.model_dump(mode="json"),
@@ -311,7 +312,21 @@ def stock_detail(symbol: str) -> dict:
     if not q:
         raise HTTPException(status_code=404, detail=f"Symbol not found: {symbol}")
     sig = next((s for s in hub.signals if s.symbol == symbol), None)
-    rel_events = [e for e in hub.events if any(b.symbol == symbol for b in e.impacts) or q.sector in e.affected_sectors][:10]
+    sym_low = symbol.replace(".NS", "").lower()
+    name_tokens = [t for t in re.split(r"[^a-z0-9]+", q.name.lower()) if len(t) >= 4 and t not in ("corp", "inc", "ltd", "limited", "india", "group", "holdings", "company")]
+
+    def _event_relevance(e) -> tuple[int, int, float]:
+        txt = f"{e.summary.headline} {e.raw_excerpt}".lower()
+        direct = 1 if (re.search(r"\b" + re.escape(sym_low) + r"\b", txt) or any(re.search(r"\b" + re.escape(tok) + r"\b", txt) for tok in name_tokens[:2])) else 0
+        has_impact = 1 if any(b.symbol == symbol for b in e.impacts) else 0
+        return (direct, has_impact, e.shock_magnitude)
+
+    rel_events = [
+        e for e in hub.events
+        if _event_relevance(e)[0] == 1 or any(b.symbol == symbol for b in e.impacts) or q.sector in e.affected_sectors
+    ]
+    rel_events.sort(key=_event_relevance, reverse=True)
+    rel_events = rel_events[:10]
     rel_impacts = [b.model_dump(mode="json") for e in hub.events if e.provenance.status == "VERIFIED" for b in e.impacts if b.symbol == symbol][:8]
     opts = build_options_summary(symbol=symbol, market=q.market, spot_price=q.price, freshness_label=q.provenance.freshness_label)
     chart_series = hub.series_map.get(symbol, [q.prev_close, q.price])

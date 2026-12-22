@@ -29,12 +29,29 @@ def _safe_int(val: Any) -> int:
 def _clean_iv(val: Any, fallback: float) -> float:
     try:
         f = float(val)
-        # Yahoo emits 1e-5 placeholder IV on illiquid deep-ITM contracts
-        if math.isfinite(f) and 0.05 <= f <= 3.0:
+        # Yahoo emits 1e-5 / 0.03125 / 0.0625 placeholder IV on illiquid or after-hours contracts
+        if math.isfinite(f) and 0.10 <= f <= 3.0:
             return f
     except (TypeError, ValueError):
         pass
     return fallback
+
+
+def _safe_price(last_val: Any, bid_val: Any = None, ask_val: Any = None) -> float | None:
+    try:
+        bid = float(bid_val) if bid_val is not None else 0.0
+        ask = float(ask_val) if ask_val is not None else 0.0
+        if math.isfinite(bid) and math.isfinite(ask) and bid > 0 and ask >= bid:
+            return round((bid + ask) / 2.0, 2)
+    except (TypeError, ValueError):
+        pass
+    try:
+        last = float(last_val)
+        if math.isfinite(last) and last > 0:
+            return round(last, 2)
+    except (TypeError, ValueError):
+        pass
+    return None
 
 
 def _pick_expiry(expirations: tuple[str, ...], preferred_days: int = 14) -> tuple[str, int] | None:
@@ -116,12 +133,14 @@ def fetch_live_option_chain(
             oi = _safe_int(getattr(row, "openInterest", 0))
             vol = _safe_int(getattr(row, "volume", 0))
             iv = _clean_iv(getattr(row, "impliedVolatility", fallback_iv), fallback_iv)
+            last_px = _safe_price(getattr(row, "lastPrice", None), getattr(row, "bid", None), getattr(row, "ask", None))
             total_oi += oi
             total_vol += vol
-            entry = strike_map.setdefault(k, {"strike": k, "call_oi": 0, "put_oi": 0, "call_iv": fallback_iv, "put_iv": fallback_iv, "call_vol": 0, "put_vol": 0})
+            entry = strike_map.setdefault(k, {"strike": k, "call_oi": 0, "put_oi": 0, "call_iv": fallback_iv, "put_iv": fallback_iv, "call_vol": 0, "put_vol": 0, "call_last": None, "put_last": None})
             entry["call_oi"] = oi
             entry["call_vol"] = vol
             entry["call_iv"] = iv
+            entry["call_last"] = last_px
 
         for row in puts_df.itertuples(index=False):
             k = float(getattr(row, "strike", 0.0))
@@ -130,12 +149,14 @@ def fetch_live_option_chain(
             oi = _safe_int(getattr(row, "openInterest", 0))
             vol = _safe_int(getattr(row, "volume", 0))
             iv = _clean_iv(getattr(row, "impliedVolatility", fallback_iv), fallback_iv)
+            last_px = _safe_price(getattr(row, "lastPrice", None), getattr(row, "bid", None), getattr(row, "ask", None))
             total_oi += oi
             total_vol += vol
-            entry = strike_map.setdefault(k, {"strike": k, "call_oi": 0, "put_oi": 0, "call_iv": fallback_iv, "put_iv": fallback_iv, "call_vol": 0, "put_vol": 0})
+            entry = strike_map.setdefault(k, {"strike": k, "call_oi": 0, "put_oi": 0, "call_iv": fallback_iv, "put_iv": fallback_iv, "call_vol": 0, "put_vol": 0, "call_last": None, "put_last": None})
             entry["put_oi"] = oi
             entry["put_vol"] = vol
             entry["put_iv"] = iv
+            entry["put_last"] = last_px
 
         if total_oi <= 0 or not strike_map:
             _CHAIN_CACHE[cache_key] = (now, None)

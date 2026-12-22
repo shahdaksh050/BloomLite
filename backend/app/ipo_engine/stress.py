@@ -19,21 +19,29 @@ _S1_TITLE_RE = re.compile(r"^\s*(?:S-1(?:/A)?|F-1(?:/A)?)\s*-\s*(.+?)\s*(?:\(\d{
 
 def _guess_sector_from_text(text: str) -> str:
     low = text.lower()
-    if any(k in low for k in ("bio", "pharma", "therapeut", "med", "health", "clinic", "genom")):
+
+    def has_any(*patterns: str) -> bool:
+        return any(re.search(p, low) for p in patterns)
+
+    if has_any(r"\bbio(tech|pharma)?\b", r"\bpharma", r"\btherapeut", r"\bmed(ical|tech)?\b", r"\bhealth(care)?\b", r"\bclinic", r"\bgenom"):
         return "PHARMA"
-    if any(k in low for k in ("semi", "chip", "silicon", "ai ", "software", "cloud", "cyber", "tech", "data")):
+    if has_any(r"\bsemiconductor", r"\bchip(set)?\b", r"\bsilicon\b", r"\bsoftware\b", r"\bcloud\b", r"\bcyber", r"\bdata center\b", r"\bai\b"):
         return "SEMICONDUCTORS"
-    if any(k in low for k in ("energy", "oil", "gas", "solar", "power", "petrol", "grid")):
+    if has_any(r"\benergy\b", r"\boil\b", r"\bgas\b", r"\bsolar\b", r"\bpower\b", r"\bpetrol", r"\bgrid\b"):
         return "ENERGY"
-    if any(k in low for k in ("defense", "aero", "space", "drone", "missile")):
+    if has_any(r"\bdefen[cs]e\b", r"\baerospace\b", r"\bdrone\b", r"\bmissile\b", r"\bspacecraft\b", r"\brocket\b"):
         return "DEFENSE"
-    if any(k in low for k in ("bank", "financ", "capital", "insur", "acquisition", "spac", "trust", "fund")):
+    if has_any(r"\buranium\b", r"\bmining\b", r"\bmineral", r"\bmetal", r"\bsteel\b", r"\bgold\b", r"\broyalty\b"):
+        return "METALS_INFRA"
+    if has_any(r"\bbank\b", r"\bfinanc", r"\bcapital\b", r"\binsur", r"\bacquisition corp\b", r"\bspac\b", r"\btrust\b", r"\bfund\b"):
         return "BANKING"
-    if any(k in low for k in ("auto", "ev ", "vehicle", "battery", "mobility")):
+    if has_any(r"\bauto(motive)?\b", r"\bev\b", r"\bvehicle", r"\bbattery\b", r"\bmobility\b"):
         return "AUTO_EV"
-    if any(k in low for k in ("air", "cargo", "logistics", "freight", "shipping")):
+    if has_any(r"\bair(line|way|cargo)?\b", r"\bcargo\b", r"\blogistics\b", r"\bfreight\b", r"\bshipping\b", r"\baviation\b"):
         return "AVIATION"
-    return "TECH_IT"
+    if has_any(r"\bbeauty\b", r"\bcosmetic", r"\bapparel\b", r"\bfood", r"\bbeverag", r"\bretail\b", r"\bconsumer\b"):
+        return "FMCG"
+    return "GENERAL"
 
 
 def _parse_sec_s1_filings(events: list[VerifiedEvent]) -> list[dict]:

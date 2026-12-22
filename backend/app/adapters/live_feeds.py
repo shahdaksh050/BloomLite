@@ -99,22 +99,65 @@ PUBLIC_NEWS_FEEDS: list[dict] = [
 
 
 CHOKEPOINT_KEYWORDS: dict[str, tuple[str, ...]] = {
-    "STRAIT_OF_HORMUZ": ("hormuz", "iran", "persian gulf", "strait of hormuz", "iranian", "tanker", "opec"),
-    "RED_SEA_BAB_EL_MANDEB": ("red sea", "houthi", "yemen", "bab el-mandeb", "bab al-mandab", "shipping attack"),
+    "STRAIT_OF_HORMUZ": ("hormuz", "strait of hormuz", "persian gulf", "tanker", "opec"),
+    "RED_SEA_BAB_EL_MANDEB": ("red sea", "houthi", "bab el-mandeb", "bab al-mandab", "shipping attack"),
     "SUEZ_CANAL": ("suez", "egypt canal", "mediterranean shipping"),
     "STRAIT_OF_MALACCA": ("malacca", "south china sea"),
-    "TAIWAN_STRAIT": ("taiwan", "tsmc", "china military", "chip war", "semiconductor export"),
+    "TAIWAN_STRAIT": ("taiwan strait", "tsmc", "china military", "chip war", "semiconductor export"),
 }
 
+_MARITIME_OR_CONFLICT_CTX = (
+    "oil", "crude", "brent", "ship", "vessel", "tanker", "freight", "blockade",
+    "missile", "airstrike", "strike", "attack", "navy", "naval", "sanction", "drone",
+    "nuclear", "port", "refinery", "pipeline", "cargo", "strait", "military", "war",
+)
+
 SHOCK_TAG_KEYWORDS: dict[str, tuple[str, ...]] = {
-    "BRENT_CRUDE": ("oil", "crude", "brent", "opec", "petroleum", "refinery", "pipeline", "iran", "hormuz"),
+    "BRENT_CRUDE": ("oil", "crude", "brent", "opec", "petroleum", "refinery", "pipeline", "hormuz"),
     "CONTAINER_FREIGHT": ("shipping", "freight", "container", "vessel", "red sea", "suez", "port strike"),
-    "DEFENSE_SPEND": ("missile", "airstrike", "military", "defense", "nato", "drone", "war", "strike", "israel", "gaza", "lebanon"),
-    "GOLD_SAFE_HAVEN": ("gold", "bullion", "safe haven", "escalate", "escalation", "sanction"),
-    "RISK_OFF_VOL": ("crash", "plunge", "selloff", "panic", "vix", "crisis", "tariff", "war"),
-    "RATE_EXPECTATIONS": ("fed ", "federal reserve", "rbi", "interest rate", "inflation", "cpi", "powell", "rate cut", "rate hike"),
-    "SEMI_SUPPLY": ("chip", "semiconductor", "nvidia", "tsmc", "asml", "export control", "ai ban"),
+    "DEFENSE_SPEND": ("missile", "airstrike", "military", "defense", "defence", "nato", "drone", "air force", "defense bill", "weapons"),
+    "GOLD_SAFE_HAVEN": ("gold", "bullion", "safe haven", "sanction", "tariff"),
+    "RISK_OFF_VOL": ("crash", "plunge", "selloff", "panic", "vix", "crisis", "tariff", "blockade"),
+    "RATE_EXPECTATIONS": ("fed ", "federal reserve", "rbi", "interest rate", "inflation", "cpi", "powell", "rate cut", "rate hike", "bond yield", "treasury yield"),
+    "SEMI_SUPPLY": ("chip", "semiconductor", "nvidia", "tsmc", "asml", "export control", "ai ban", "export restriction"),
 }
+
+_STOP_WORDS = {
+    "the", "and", "for", "with", "that", "this", "from", "into", "over", "after",
+    "about", "amid", "says", "said", "will", "would", "could", "have", "has", "been",
+    "more", "than", "new", "their", "they", "what", "when", "where", "who", "why",
+    "how", "are", "was", "were", "not", "but", "its", "his", "her", "our", "you",
+    "report", "reports", "update", "news", "latest", "breaking",
+}
+
+
+def headline_cluster_tokens(title: str) -> set[str]:
+    """Extract lightly stemmed content tokens for conservative cross-publisher corroboration."""
+    tokens: set[str] = set()
+    for raw in re.findall(r"[a-z0-9]{3,}", (title or "").lower()):
+        if raw in _STOP_WORDS:
+            continue
+        stem = raw
+        if len(stem) > 5 and stem.endswith("ing"):
+            stem = stem[:-3]
+        elif len(stem) > 4 and stem.endswith(("ed", "es")):
+            stem = stem[:-2]
+        elif len(stem) > 3 and stem.endswith("s") and not stem.endswith("ss"):
+            stem = stem[:-1]
+        if len(stem) >= 3 and stem not in _STOP_WORDS:
+            tokens.add(stem)
+    return tokens
+
+
+def headlines_corroborate(tokens_a: set[str], tokens_b: set[str]) -> bool:
+    """True when two independent publisher headlines strongly describe the same story."""
+    if len(tokens_a) < 3 or len(tokens_b) < 3:
+        return False
+    overlap = len(tokens_a & tokens_b)
+    if overlap < 3:
+        return False
+    jaccard = overlap / len(tokens_a | tokens_b)
+    return jaccard >= 0.34 or overlap >= 4
 
 
 def classify_event_tags(text: str) -> tuple[list[str], list[str], list[str], float, float | None, float | None]:
@@ -124,8 +167,24 @@ def classify_event_tags(text: str) -> tuple[list[str], list[str], list[str], flo
     def matches(keyword: str) -> bool:
         return bool(re.search(r"\b" + re.escape(keyword.strip()) + r"(?:s|es|ed|ing|ion)?\b", low))
 
+    has_market_or_strike_ctx = any(matches(k) for k in _MARITIME_OR_CONFLICT_CTX)
     cps = [cp for cp, kws in CHOKEPOINT_KEYWORDS.items() if any(matches(k) for k in kws)]
+    # Require explicit market/maritime/strike context for country-level Iran/Yemen/Taiwan mentions
+    if "STRAIT_OF_HORMUZ" not in cps and matches("iran") and has_market_or_strike_ctx and any(matches(k) for k in ("oil", "crude", "brent", "ship", "vessel", "tanker", "strait", "blockade", "missile", "airstrike", "strike")):
+        cps.append("STRAIT_OF_HORMUZ")
+    if "RED_SEA_BAB_EL_MANDEB" not in cps and matches("yemen") and any(matches(k) for k in ("ship", "vessel", "tanker", "attack", "missile", "strike", "houthi", "freight", "cargo")):
+        cps.append("RED_SEA_BAB_EL_MANDEB")
+    if "TAIWAN_STRAIT" not in cps and matches("taiwan") and any(matches(k) for k in ("chip", "semiconductor", "tsmc", "blockade", "missile", "invasion", "military", "export")):
+        cps.append("TAIWAN_STRAIT")
+
     tags = [tg for tg, kws in SHOCK_TAG_KEYWORDS.items() if any(matches(k) for k in kws)]
+    # If Hormuz/Red Sea genuinely triggered with maritime/energy context, ensure oil/freight tag exists
+    if "STRAIT_OF_HORMUZ" in cps and "BRENT_CRUDE" not in tags:
+        tags.append("BRENT_CRUDE")
+    if "RED_SEA_BAB_EL_MANDEB" in cps and "CONTAINER_FREIGHT" not in tags:
+        tags.append("CONTAINER_FREIGHT")
+    if "TAIWAN_STRAIT" in cps and "SEMI_SUPPLY" not in tags:
+        tags.append("SEMI_SUPPLY")
 
     sectors: list[str] = []
     if "BRENT_CRUDE" in tags:

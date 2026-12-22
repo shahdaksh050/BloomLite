@@ -71,10 +71,10 @@ export default function CalibrationPage() {
         {[
           ["Resolved", String(data.resolved_predictions)],
           ["Pending", String(data.pending_predictions)],
-          ["Accuracy", `${data.directional_accuracy_pct}%`],
-          ["Brier", data.brier_score.toFixed(4)],
-          ["80% Cov", `${data.empirical_80_coverage_pct}%`],
-          ["Win Rate", `${data.signal_win_rate_pct}%`],
+          ["Accuracy", data.resolved_predictions > 0 ? `${data.directional_accuracy_pct}%` : "—"],
+          ["Brier", data.resolved_predictions > 0 ? data.brier_score.toFixed(4) : "—"],
+          ["80% Cov", data.resolved_predictions > 0 ? `${data.empirical_80_coverage_pct}%` : "—"],
+          ["Win Rate", data.resolved_predictions > 0 ? `${data.signal_win_rate_pct}%` : "—"],
         ].map(([label, val]) => (
           <div key={label} className="terminal-panel px-3.5 py-3">
             <div className="text-[10px] uppercase tracking-wider text-[#929ba9]">{label}</div>
@@ -82,6 +82,12 @@ export default function CalibrationPage() {
           </div>
         ))}
       </div>
+
+      {data.resolved_predictions === 0 && (
+        <div className="terminal-panel px-4 py-2.5 text-xs text-[#9aa1ac]">
+          Awaiting elapsed prediction horizons ({data.pending_predictions} pending). Accuracy, Brier score, coverage, and win rate appear automatically once outcomes mature.
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className="terminal-panel overflow-hidden">

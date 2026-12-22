@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import re
 import time
 import xml.etree.ElementTree as ET
 from datetime import date, datetime
@@ -102,27 +103,31 @@ def _format_issue_size(raw_shares: Any, price_band: str) -> str:
 
 def _guess_india_sector(name: str) -> str:
     low = name.lower()
-    if any(k in low for k in ("lab", "pharma", "bio", "health", "hosp", "med", "clinic", "diag")):
+
+    def has_any(*patterns: str) -> bool:
+        return any(re.search(p, low) for p in patterns)
+
+    if has_any(r"\blab(tech|orator)?\b", r"\bpharma\b", r"\bbio(tech|pharma)?\b", r"\bhealth\b", r"\bhosp(ital)?\b", r"\bmed(ical|tech)?\b", r"\bclinic\b", r"\bdiagnost"):
         return "PHARMA"
-    if any(k in low for k in ("solar", "power", "energy", "fuel", "green", "gas", "hydro", "oil", "petro")):
+    if has_any(r"\bsolar\b", r"\bpower\b", r"\benergy\b", r"\bfuel\b", r"\bhydro\b", r"\boil\b", r"\bpetro", r"\bgas\b"):
         return "ENERGY"
-    if any(k in low for k in ("tech", "soft", "cloud", "data", "semi", "ai ", "digital", "cyber", "info")):
-        return "TECH_IT"
-    if any(k in low for k in ("bank", "fin", "cap", "invest", "insur", "invit", "reit", "trust", "fund")):
-        return "BANKING"
-    if any(k in low for k in ("aero", "def", "space", "drone")):
+    if has_any(r"\bdefen[cs]e\b", r"\baerospace\b", r"\bmissile\b", r"\bdrone\b", r"\barmaments?\b"):
         return "DEFENSE"
-    if any(k in low for k in ("auto", "motor", "ev ", "tyre", "mobil")):
-        return "AUTO_EV"
-    if any(k in low for k in ("chem", "paint", "resin", "poly", "plast")):
+    if has_any(r"\bbuildspace\b", r"\brealty\b", r"\breal estate\b", r"\binfra\b", r"\bconstruct", r"\bsteel\b", r"\bmetal\b", r"\balum", r"\biron\b", r"\bmining\b", r"\balloy\b", r"\buranium\b"):
+        return "METALS_INFRA"
+    if has_any(r"\bchem(ical)?s?\b", r"\bpaints?\b", r"\bresins?\b", r"\bpoly(mer)?\b", r"\bplast"):
         return "CHEMICALS_PAINTS"
-    if any(k in low for k in ("steel", "metal", "alum", "iron", "mine", "alloy")):
-        return "METALS_MINING"
-    if any(k in low for k in ("air", "cargo", "logist", "trans", "ship", "port")):
+    if has_any(r"\bbank\b", r"\bfinanc", r"\bcapital\b", r"\binvest", r"\binsur", r"\binvit\b", r"\breit\b", r"\bfund\b"):
+        return "BANKING"
+    if has_any(r"\bauto\b", r"\bmotors?\b", r"\bev\b", r"\btyre\b", r"\bmobility\b"):
+        return "AUTO_EV"
+    if has_any(r"\bair(lines?|ways?)?\b", r"\bcargo\b", r"\blogistics\b", r"\baviation\b", r"\bshipping\b", r"\bports?\b"):
         return "AVIATION"
-    if any(k in low for k in ("food", "agro", "fmcg", "bev", "consumer", "retail")):
+    if has_any(r"\bfood\b", r"\bagro\b", r"\bfmcg\b", r"\bbeverag", r"\bconsumer\b", r"\bretail\b", r"\bbeauty\b", r"\bcosmetic"):
         return "FMCG"
-    return "TECH_IT"
+    if has_any(r"\btech(nolog(y|ies))?\b", r"\bsoft(ware)?\b", r"\bcloud\b", r"\bsemiconductor\b", r"\bcyber\b", r"\binfotech\b", r"\bdigital\b"):
+        return "TECH_IT"
+    return "GENERAL"
 
 
 def parse_nse_category_breakdown(payload: dict[str, Any]) -> dict[str, float | None]:
@@ -383,6 +388,8 @@ def parse_nse_option_chain_v3(
             continue
         c_iv = _clean_iv(ce.get("impliedVolatility"), fallback_iv)
         p_iv = _clean_iv(pe.get("impliedVolatility"), fallback_iv)
+        c_last = _safe_float(ce.get("lastPrice"))
+        p_last = _safe_float(pe.get("lastPrice"))
         total_oi += c_oi + p_oi
         total_vol += c_vol + p_vol
         try:
@@ -398,6 +405,8 @@ def parse_nse_option_chain_v3(
             "put_iv": p_iv,
             "call_vol": c_vol,
             "put_vol": p_vol,
+            "call_last": c_last if c_last and c_last > 0 else None,
+            "put_last": p_last if p_last and p_last > 0 else None,
         }
 
     if total_oi <= 0 or not strike_map:
@@ -416,6 +425,9 @@ def parse_nse_option_chain_v3(
     except ValueError:
         iso_expiry = expiry_str
 
+    prev_oi = total_oi - total_oi_chg
+    oi_change_pct = round(total_oi_chg / prev_oi * 100.0, 2) if prev_oi > 0 and total_oi_chg != 0 else None
+
     return {
         "oi_rows": ordered,
         "expiry_date": iso_expiry,
@@ -425,6 +437,7 @@ def parse_nse_option_chain_v3(
         "total_oi": total_oi,
         "total_vol": total_vol,
         "total_oi_change": total_oi_chg,
+        "oi_change_pct": oi_change_pct,
         "underlying_value": underlying,
         "exchange_timestamp": str(records.get("timestamp") or ""),
         "source": "nse_live",
