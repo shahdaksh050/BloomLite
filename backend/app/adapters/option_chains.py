@@ -1,0 +1,176 @@
+"""
+Live Option Chain Adapter (yfinance for US/ADR equities & ETFs).
+Caches chains for 15 minutes with circuit-breaker protection.
+Returns None honestly for unsupported markets (e.g. NSE .NS) or upstream errors so
+options_engine.py falls back transparently to SYNTHETIC_FIXTURE.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from datetime import date, datetime
+from typing import Any
+
+from app.core.reliability import CircuitRegistry
+
+_CHAIN_CACHE: dict[str, tuple[float, dict[str, Any] | None]] = {}
+_CHAIN_TTL_SECONDS = 900.0  # 15 min cache respects Yahoo rate limits
+
+
+def _safe_int(val: Any) -> int:
+    try:
+        f = float(val)
+        return int(f) if math.isfinite(f) and f > 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _clean_iv(val: Any, fallback: float) -> float:
+    try:
+        f = float(val)
+        # Yahoo emits 1e-5 placeholder IV on illiquid deep-ITM contracts
+        if math.isfinite(f) and 0.05 <= f <= 3.0:
+            return f
+    except (TypeError, ValueError):
+        pass
+    return fallback
+
+
+def _pick_expiry(expirations: tuple[str, ...], preferred_days: int = 14) -> tuple[str, int] | None:
+    if not expirations:
+        return None
+    today = date.today()
+    scored: list[tuple[int, int, str]] = []
+    for exp in expirations:
+        try:
+            d = datetime.strptime(exp, "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        dte = (d - today).days
+        if dte < 1:
+            continue
+        scored.append((abs(dte - preferred_days), dte, exp))
+    if not scored:
+        return None
+    scored.sort(key=lambda x: x[0])
+    _, best_dte, best_exp = scored[0]
+    return best_exp, best_dte
+
+
+def fetch_live_option_chain(
+    symbol: str,
+    spot_price: float,
+    *,
+    preferred_days: int = 14,
+    fallback_iv: float = 0.25,
+    circuits: CircuitRegistry | None = None,
+) -> dict[str, Any] | None:
+    """
+    Fetch real US option chain OI/IV/volume around spot via yfinance.
+    Returns dict with oi_rows, expiry_date, days_to_expiry, vol_oi_ratio, atm_iv_pct — or None.
+    """
+    if (
+        not symbol
+        or symbol.endswith((".NS", ".BO", "=F", "=X"))
+        or symbol.startswith("^")
+        or spot_price <= 0
+    ):
+        return None
+
+    cache_key = f"{symbol}:{preferred_days}"
+    now = time.monotonic()
+    cached = _CHAIN_CACHE.get(cache_key)
+    if cached and (now - cached[0]) < _CHAIN_TTL_SECONDS:
+        return cached[1]
+
+    cb = circuits.get("yfinance_options", failure_threshold=4, recovery_seconds=180) if circuits else None
+    if cb and not cb.allow():
+        return None
+
+    try:
+        import yfinance as yf  # type: ignore
+
+        ticker = yf.Ticker(symbol)
+        exps = tuple(ticker.options or ())
+        picked = _pick_expiry(exps, preferred_days=preferred_days)
+        if not picked:
+            _CHAIN_CACHE[cache_key] = (now, None)
+            return None
+        expiry_str, dte = picked
+        chain = ticker.option_chain(expiry_str)
+        calls_df = chain.calls
+        puts_df = chain.puts
+        if calls_df is None or puts_df is None or (calls_df.empty and puts_df.empty):
+            _CHAIN_CACHE[cache_key] = (now, None)
+            return None
+
+        strike_map: dict[float, dict[str, Any]] = {}
+        total_vol = 0
+        total_oi = 0
+
+        for row in calls_df.itertuples(index=False):
+            k = float(getattr(row, "strike", 0.0))
+            if not math.isfinite(k) or k <= 0:
+                continue
+            oi = _safe_int(getattr(row, "openInterest", 0))
+            vol = _safe_int(getattr(row, "volume", 0))
+            iv = _clean_iv(getattr(row, "impliedVolatility", fallback_iv), fallback_iv)
+            total_oi += oi
+            total_vol += vol
+            entry = strike_map.setdefault(k, {"strike": k, "call_oi": 0, "put_oi": 0, "call_iv": fallback_iv, "put_iv": fallback_iv, "call_vol": 0, "put_vol": 0})
+            entry["call_oi"] = oi
+            entry["call_vol"] = vol
+            entry["call_iv"] = iv
+
+        for row in puts_df.itertuples(index=False):
+            k = float(getattr(row, "strike", 0.0))
+            if not math.isfinite(k) or k <= 0:
+                continue
+            oi = _safe_int(getattr(row, "openInterest", 0))
+            vol = _safe_int(getattr(row, "volume", 0))
+            iv = _clean_iv(getattr(row, "impliedVolatility", fallback_iv), fallback_iv)
+            total_oi += oi
+            total_vol += vol
+            entry = strike_map.setdefault(k, {"strike": k, "call_oi": 0, "put_oi": 0, "call_iv": fallback_iv, "put_iv": fallback_iv, "call_vol": 0, "put_vol": 0})
+            entry["put_oi"] = oi
+            entry["put_vol"] = vol
+            entry["put_iv"] = iv
+
+        if total_oi <= 0 or not strike_map:
+            _CHAIN_CACHE[cache_key] = (now, None)
+            return None
+
+        # Keep the 19 strikes closest to spot so walls/Max Pain/charts stay crisp & focused
+        ordered = sorted(strike_map.values(), key=lambda x: abs(x["strike"] - spot_price))[:19]
+        ordered.sort(key=lambda x: x["strike"])
+
+        # Compute ATM IV from the 2 strikes closest to spot
+        nearest = sorted(ordered, key=lambda x: abs(x["strike"] - spot_price))[:2]
+        iv_samples = [
+            v
+            for r in nearest
+            for v in (r["call_iv"], r["put_iv"])
+            if 0.05 <= v <= 3.0
+        ]
+        atm_iv_pct = round(sum(iv_samples) / len(iv_samples) * 100.0, 2) if iv_samples else round(fallback_iv * 100.0, 2)
+        vol_oi_ratio = round(min(10.0, total_vol / max(total_oi, 1)), 2)
+
+        result = {
+            "oi_rows": ordered,
+            "expiry_date": expiry_str,
+            "days_to_expiry": dte,
+            "atm_iv_pct": atm_iv_pct,
+            "vol_oi_ratio": vol_oi_ratio,
+            "total_oi": total_oi,
+            "total_vol": total_vol,
+        }
+        _CHAIN_CACHE[cache_key] = (now, result)
+        if cb:
+            cb.record_success()
+        return result
+    except Exception as exc:  # noqa: BLE001 — third-party network/parser boundary
+        if cb:
+            cb.record_failure(type(exc).__name__)
+        _CHAIN_CACHE[cache_key] = (now, None)
+        return None

@@ -1,0 +1,78 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #0a0b0d;
+  --bg-surface: #111317;
+  --bg-raised: #171a20;
+  --bg-hover: #1e222a;
+  --border-subtle: #23272f;
+  --border-strong: #323844;
+  --text-primary: #eceef1;
+  --text-secondary: #9aa1ac;
+  --text-muted: #646b78;
+  --bull: #10b981;
+  --bear: #e5484d;
+  --warn: #eab308;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  margin: 0;
+  padding: 0;
+  overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+.terminal-panel {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+}
+
+.terminal-panel-raised {
+  background-color: var(--bg-raised);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #0a0b0d;
+}
+::-webkit-scrollbar-thumb {
+  background: #2b303a;
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #404856;
+}
+
+body {
+  font-variant-numeric: tabular-nums;
+}
+
+a, button:enabled, select:enabled {
+  cursor: pointer;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}

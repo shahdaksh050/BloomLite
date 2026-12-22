@@ -1,0 +1,502 @@
+"""
+Live India Market Data Adapters (NSE India public JSON + SEBI RSS).
+All external requests route through safe_fetch_bytes() (SSRF-safe, redirect-checked,
+size-capped) and untrusted text is sanitized. Returns empty/None on upstream failure
+so callers fail closed or fall back honestly to labeled fixtures.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import time
+import xml.etree.ElementTree as ET
+from datetime import date, datetime
+from typing import Any
+from urllib.parse import quote as url_quote
+
+from app.core.reliability import CircuitRegistry
+from app.core.security import safe_fetch_bytes, sanitize_untrusted_text
+from app.schemas.truth import FreshnessLabel, SourceTier
+
+_NSE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json,text/plain,*/*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://www.nseindia.com/market-data/all-upcoming-issues-ipo",
+}
+
+_NSE_OPT_HEADERS = {
+    **_NSE_HEADERS,
+    "Referer": "https://www.nseindia.com/option-chain",
+}
+
+_IPO_CACHE: tuple[float, list[dict[str, Any]]] | None = None
+_IPO_TTL_SECONDS = 600.0  # 10 min cache
+
+_OPT_CACHE: dict[str, tuple[float, dict[str, Any] | None]] = {}
+_OPT_TTL_SECONDS = 900.0  # 15 min cache
+
+_SEBI_CACHE: tuple[float, list[dict[str, Any]]] | None = None
+_SEBI_TTL_SECONDS = 900.0
+
+
+def _safe_float(val: Any) -> float | None:
+    if val is None or val == "":
+        return None
+    try:
+        f = float(str(val).replace(",", "").strip())
+        return round(f, 2) if math.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_int(val: Any) -> int:
+    try:
+        f = float(val)
+        return int(f) if math.isfinite(f) and f > 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _clean_iv(val: Any, fallback: float) -> float:
+    try:
+        f = float(val)
+        if math.isfinite(f) and 5.0 <= f <= 300.0:
+            return f / 100.0
+    except (TypeError, ValueError):
+        pass
+    return fallback
+
+
+def _parse_nse_date(raw: Any) -> str:
+    s = str(raw or "").strip()
+    for fmt in ("%d-%b-%Y", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, fmt).date().isoformat()
+        except ValueError:
+            continue
+    return s or "TBD"
+
+
+def _format_issue_size(raw_shares: Any, price_band: str) -> str:
+    shares = _safe_float(raw_shares)
+    if not shares or shares <= 0:
+        return "See RHP filing"
+    # Estimate upper-band INR Cr only if price band explicitly contains numbers
+    nums = []
+    for tok in price_band.replace("Rs.", " ").replace("₹", " ").replace(",", "").split():
+        try:
+            nums.append(float(tok))
+        except ValueError:
+            continue
+    if nums:
+        est_cr = (shares * max(nums)) / 1e7
+        return f"₹{est_cr:,.0f} Cr"
+    return f"{int(shares):,} sh"
+
+
+def _guess_india_sector(name: str) -> str:
+    low = name.lower()
+    if any(k in low for k in ("lab", "pharma", "bio", "health", "hosp", "med", "clinic", "diag")):
+        return "PHARMA"
+    if any(k in low for k in ("solar", "power", "energy", "fuel", "green", "gas", "hydro", "oil", "petro")):
+        return "ENERGY"
+    if any(k in low for k in ("tech", "soft", "cloud", "data", "semi", "ai ", "digital", "cyber", "info")):
+        return "TECH_IT"
+    if any(k in low for k in ("bank", "fin", "cap", "invest", "insur", "invit", "reit", "trust", "fund")):
+        return "BANKING"
+    if any(k in low for k in ("aero", "def", "space", "drone")):
+        return "DEFENSE"
+    if any(k in low for k in ("auto", "motor", "ev ", "tyre", "mobil")):
+        return "AUTO_EV"
+    if any(k in low for k in ("chem", "paint", "resin", "poly", "plast")):
+        return "CHEMICALS_PAINTS"
+    if any(k in low for k in ("steel", "metal", "alum", "iron", "mine", "alloy")):
+        return "METALS_MINING"
+    if any(k in low for k in ("air", "cargo", "logist", "trans", "ship", "port")):
+        return "AVIATION"
+    if any(k in low for k in ("food", "agro", "fmcg", "bev", "consumer", "retail")):
+        return "FMCG"
+    return "TECH_IT"
+
+
+def parse_nse_category_breakdown(payload: dict[str, Any]) -> dict[str, float | None]:
+    """Extract real QIB / NII / Retail / Total oversubscription multiples from NSE JSON."""
+    out: dict[str, float | None] = {
+        "qib": None,
+        "nii": None,
+        "retail": None,
+        "total": None,
+    }
+    for row in payload.get("dataList", []) or []:
+        sr = str(row.get("srNo") or "").strip()
+        cat = str(row.get("category") or "").strip().lower()
+        val = _safe_float(row.get("noOfTotalMeant"))
+        if val is None:
+            continue
+        if sr == "1" or "qualified institutional" in cat:
+            out["qib"] = val
+        elif sr == "2" or cat == "non institutional investors":
+            out["nii"] = val
+        elif sr == "3" or "retail individual" in cat:
+            out["retail"] = val
+        elif cat == "total" and sr in ("", "None"):
+            out["total"] = val
+    return out
+
+
+def parse_nse_ipo_rows(
+    current_items: list[dict[str, Any]],
+    upcoming_items: list[dict[str, Any]],
+    category_map: dict[str, dict[str, float | None]] | None = None,
+) -> list[dict[str, Any]]:
+    """Normalize NSE current + upcoming IPO payloads without fabricating missing metrics."""
+    cat_map = category_map or {}
+    results: list[dict[str, Any]] = []
+    seen_symbols: set[str] = set()
+
+    for raw, default_status in [(r, "OPEN") for r in current_items] + [(r, "UPCOMING") for r in upcoming_items]:
+        if not isinstance(raw, dict):
+            continue
+        symbol = sanitize_untrusted_text(str(raw.get("symbol") or ""), max_chars=32).strip()
+        name = sanitize_untrusted_text(str(raw.get("companyName") or ""), max_chars=120).strip()
+        if not name or (symbol and symbol in seen_symbols):
+            continue
+        # Skip debt/InvIT trusts so the IPO board focuses on operating equity listings
+        seg = str(raw.get("segment") or "").strip().lower()
+        series = str(raw.get("series") or "").strip().upper()
+        if seg in ("invit", "reit", "debt") or series in ("IV", "RR", "GB", "SG"):
+            continue
+        if symbol:
+            seen_symbols.add(symbol)
+
+        price_band = sanitize_untrusted_text(str(raw.get("issuePrice") or "See RHP"), max_chars=60).replace("Rs.", "₹").replace(" to ", " – ")
+        issue_size = _format_issue_size(raw.get("issueSize"), str(raw.get("issuePrice") or ""))
+        board = "SME" if series == "SM" else "MAINBOARD"
+        cats = cat_map.get(symbol, {})
+        total_x = cats.get("total")
+        if total_x is None:
+            total_x = _safe_float(raw.get("noOfTotalMeantcons")) or _safe_float(raw.get("noOfTime"))
+
+        status_raw = str(raw.get("status") or "").strip().lower()
+        status = "OPEN" if (default_status == "OPEN" or status_raw == "active") else "UPCOMING"
+        freshness = FreshnessLabel.DELAYED_15M if status == "OPEN" else FreshnessLabel.EOD
+
+        results.append(
+            {
+                "ipo_id": f"nse-ipo-{(symbol or name).lower().replace(' ', '-')[:40]}",
+                "company_name": name,
+                "market": "IN",
+                "board": board,
+                "sector": _guess_india_sector(name),
+                "status": status,
+                "price_band": price_band or "See RHP",
+                "issue_size": issue_size,
+                "open_date": _parse_nse_date(raw.get("issueStartDate")),
+                "close_date": _parse_nse_date(raw.get("issueEndDate")),
+                "listing_date": "TBD",
+                "subscription_total_x": total_x,
+                "subscription_qib_x": cats.get("qib"),
+                "subscription_nii_x": cats.get("nii"),
+                "subscription_retail_x": cats.get("retail"),
+                "unofficial_gmp_pct": None,  # Never fabricate grey-market premium
+                "filing_url": "https://www.nseindia.com/market-data/all-upcoming-issues-ipo",
+                "source_tier": SourceTier.T1_REGULATORY,
+                "freshness_label": freshness,
+            }
+        )
+    return results
+
+
+async def _fetch_nse_category(symbol: str) -> tuple[str, dict[str, float | None]]:
+    url = f"https://www.nseindia.com/api/ipo-active-category?symbol={url_quote(symbol, safe='')}"
+    try:
+        body, _ = await safe_fetch_bytes(url, timeout=8.0, headers=_NSE_HEADERS)
+        data = json.loads(body.decode("utf-8", errors="replace"))
+        return symbol, parse_nse_category_breakdown(data)
+    except Exception:  # noqa: BLE001 — optional enrichment boundary
+        return symbol, {}
+
+
+async def fetch_nse_live_ipos(circuits: CircuitRegistry | None = None) -> list[dict[str, Any]]:
+    """Fetch live active & upcoming India IPOs with QIB/NII/Retail multiples from NSE."""
+    global _IPO_CACHE
+    now = time.monotonic()
+    if _IPO_CACHE and (now - _IPO_CACHE[0]) < _IPO_TTL_SECONDS:
+        return _IPO_CACHE[1]
+
+    cb = circuits.get("nse_ipo", failure_threshold=3, recovery_seconds=180) if circuits else None
+    if cb and not cb.allow():
+        return []
+
+    try:
+        cur_bytes, up_bytes = await asyncio.gather(
+            safe_fetch_bytes("https://www.nseindia.com/api/ipo-current-issue", timeout=10.0, headers=_NSE_HEADERS),
+            safe_fetch_bytes("https://www.nseindia.com/api/all-upcoming-issues?category=ipo", timeout=10.0, headers=_NSE_HEADERS),
+        )
+        cur_data = json.loads(cur_bytes[0].decode("utf-8", errors="replace"))
+        up_data = json.loads(up_bytes[0].decode("utf-8", errors="replace"))
+        current_items = cur_data if isinstance(cur_data, list) else []
+        upcoming_items = up_data if isinstance(up_data, list) else []
+
+        active_symbols = [
+            str(r.get("symbol") or "").strip()
+            for r in current_items[:6]
+            if isinstance(r, dict)
+            and str(r.get("symbol") or "").strip()
+            and str(r.get("segment") or "").strip().lower() not in ("invit", "reit", "debt")
+        ]
+        cat_pairs = await asyncio.gather(*(_fetch_nse_category(sym) for sym in active_symbols))
+        cat_map = {sym: data for sym, data in cat_pairs if data}
+
+        rows = parse_nse_ipo_rows(current_items, upcoming_items, cat_map)
+        _IPO_CACHE = (now, rows)
+        if cb:
+            cb.record_success()
+        return rows
+    except Exception as exc:  # noqa: BLE001 — third-party network/parser boundary
+        if cb:
+            cb.record_failure(type(exc).__name__)
+        return []
+
+
+async def fetch_sebi_rss_notices(
+    circuits: CircuitRegistry | None = None,
+    *,
+    max_items: int = 8,
+) -> list[dict[str, Any]]:
+    """Fetch official SEBI RSS regulatory notices (filters safely via sanitize_untrusted_text)."""
+    global _SEBI_CACHE
+    now = time.monotonic()
+    if _SEBI_CACHE and (now - _SEBI_CACHE[0]) < _SEBI_TTL_SECONDS:
+        return _SEBI_CACHE[1]
+
+    cb = circuits.get("sebi_rss", failure_threshold=3, recovery_seconds=300) if circuits else None
+    if cb and not cb.allow():
+        return []
+
+    try:
+        body, _ = await safe_fetch_bytes("https://www.sebi.gov.in/sebirss.xml", timeout=10.0, headers=_NSE_HEADERS)
+        root = ET.fromstring(body)
+        items: list[dict[str, Any]] = []
+        for it in root.findall(".//item")[:max_items]:
+            title = sanitize_untrusted_text(it.findtext("title") or "", max_chars=240)
+            link = (it.findtext("link") or "").strip()
+            pub_raw = (it.findtext("pubDate") or "").strip()
+            if not title or not link.startswith("https://"):
+                continue
+            items.append(
+                {
+                    "title": title,
+                    "url": link,
+                    "published_raw": pub_raw,
+                    "is_ipo_filing": any(k in title.lower() for k in ("drhp", "rhp", "ipo", "public issue", "offer document")),
+                    "source_tier": SourceTier.T1_REGULATORY.value,
+                }
+            )
+        _SEBI_CACHE = (now, items)
+        if cb:
+            cb.record_success()
+        return items
+    except Exception as exc:  # noqa: BLE001
+        if cb:
+            cb.record_failure(type(exc).__name__)
+        return []
+
+
+def map_bloomlite_to_nse_symbol(symbol: str) -> tuple[str, str] | None:
+    """Return (nse_symbol, option_chain_type) for supported India symbols."""
+    if not symbol:
+        return None
+    up = symbol.upper()
+    if up == "^NSEI":
+        return "NIFTY", "Indices"
+    if up == "^NSEBANK":
+        return "BANKNIFTY", "Indices"
+    if up.endswith(".NS"):
+        return up[:-3], "Equity"
+    return None
+
+
+def _pick_nse_expiry(expiries: list[str], preferred_days: int = 14) -> tuple[str, int] | None:
+    today = date.today()
+    scored: list[tuple[int, int, str]] = []
+    for raw in expiries:
+        try:
+            d = datetime.strptime(raw.strip(), "%d-%b-%Y").date()
+        except ValueError:
+            continue
+        dte = (d - today).days
+        if dte < 1:
+            continue
+        scored.append((abs(dte - preferred_days), dte, raw.strip()))
+    if not scored:
+        return None
+    scored.sort(key=lambda x: x[0])
+    _, best_dte, best_exp = scored[0]
+    return best_exp, best_dte
+
+
+def parse_nse_option_chain_v3(
+    payload: dict[str, Any],
+    *,
+    spot_fallback: float,
+    expiry_str: str,
+    dte: int,
+    fallback_iv: float = 0.22,
+) -> dict[str, Any] | None:
+    """Parse NSE option-chain-v3 JSON payload into BloomLite's normalized oi_rows schema."""
+    records = payload.get("records") if isinstance(payload, dict) else None
+    if not isinstance(records, dict):
+        return None
+    data = records.get("data") or []
+    if not data:
+        return None
+
+    underlying = _safe_float(records.get("underlyingValue")) or spot_fallback
+    if not underlying or underlying <= 0:
+        return None
+
+    strike_map: dict[float, dict[str, Any]] = {}
+    total_oi = 0
+    total_vol = 0
+    total_oi_chg = 0
+
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        k = _safe_float(item.get("strikePrice"))
+        if k is None or k <= 0:
+            continue
+        ce = item.get("CE") if isinstance(item.get("CE"), dict) else {}
+        pe = item.get("PE") if isinstance(item.get("PE"), dict) else {}
+        c_oi = _safe_int(ce.get("openInterest"))
+        p_oi = _safe_int(pe.get("openInterest"))
+        c_vol = _safe_int(ce.get("totalTradedVolume"))
+        p_vol = _safe_int(pe.get("totalTradedVolume"))
+        if c_oi == 0 and p_oi == 0:
+            continue
+        c_iv = _clean_iv(ce.get("impliedVolatility"), fallback_iv)
+        p_iv = _clean_iv(pe.get("impliedVolatility"), fallback_iv)
+        total_oi += c_oi + p_oi
+        total_vol += c_vol + p_vol
+        try:
+            total_oi_chg += int(float(ce.get("changeinOpenInterest") or 0)) + int(float(pe.get("changeinOpenInterest") or 0))
+        except (TypeError, ValueError):
+            pass
+
+        strike_map[k] = {
+            "strike": k,
+            "call_oi": c_oi,
+            "put_oi": p_oi,
+            "call_iv": c_iv,
+            "put_iv": p_iv,
+            "call_vol": c_vol,
+            "put_vol": p_vol,
+        }
+
+    if total_oi <= 0 or not strike_map:
+        return None
+
+    ordered = sorted(strike_map.values(), key=lambda x: abs(x["strike"] - underlying))[:19]
+    ordered.sort(key=lambda x: x["strike"])
+
+    nearest = sorted(ordered, key=lambda x: abs(x["strike"] - underlying))[:2]
+    iv_samples = [v for r in nearest for v in (r["call_iv"], r["put_iv"]) if 0.05 <= v <= 3.0]
+    atm_iv_pct = round(sum(iv_samples) / len(iv_samples) * 100.0, 2) if iv_samples else round(fallback_iv * 100.0, 2)
+    vol_oi_ratio = round(min(10.0, total_vol / max(total_oi, 1)), 2)
+
+    try:
+        iso_expiry = datetime.strptime(expiry_str, "%d-%b-%Y").date().isoformat()
+    except ValueError:
+        iso_expiry = expiry_str
+
+    return {
+        "oi_rows": ordered,
+        "expiry_date": iso_expiry,
+        "days_to_expiry": dte,
+        "atm_iv_pct": atm_iv_pct,
+        "vol_oi_ratio": vol_oi_ratio,
+        "total_oi": total_oi,
+        "total_vol": total_vol,
+        "total_oi_change": total_oi_chg,
+        "underlying_value": underlying,
+        "exchange_timestamp": str(records.get("timestamp") or ""),
+        "source": "nse_live",
+        "freshness_label": FreshnessLabel.DELAYED_15M.value,
+    }
+
+
+async def fetch_india_option_chain(
+    symbol: str,
+    spot_price: float,
+    *,
+    preferred_days: int = 14,
+    fallback_iv: float = 0.22,
+    circuits: CircuitRegistry | None = None,
+) -> dict[str, Any] | None:
+    """Fetch real NSE India option chain v3 OI/IV/volume for NIFTY, BANKNIFTY, and .NS equities."""
+    mapped = map_bloomlite_to_nse_symbol(symbol)
+    if not mapped or spot_price <= 0:
+        return None
+    nse_sym, opt_type = mapped
+    cache_key = f"{nse_sym}:{preferred_days}"
+    now = time.monotonic()
+    cached = _OPT_CACHE.get(cache_key)
+    if cached and (now - cached[0]) < _OPT_TTL_SECONDS:
+        return cached[1]
+
+    cb = circuits.get("nse_options", failure_threshold=4, recovery_seconds=180) if circuits else None
+    if cb and not cb.allow():
+        return None
+
+    try:
+        enc_sym = url_quote(nse_sym, safe="")
+        info_url = f"https://www.nseindia.com/api/option-chain-contract-info?symbol={enc_sym}"
+        info_bytes, _ = await safe_fetch_bytes(info_url, timeout=10.0, headers=_NSE_OPT_HEADERS)
+        info_data = json.loads(info_bytes.decode("utf-8", errors="replace"))
+        expiries = info_data.get("expiryDates") if isinstance(info_data, dict) else []
+        picked = _pick_nse_expiry(list(expiries or []), preferred_days=preferred_days)
+        if not picked:
+            _OPT_CACHE[cache_key] = (now, None)
+            return None
+        expiry_str, dte = picked
+
+        chain_url = (
+            f"https://www.nseindia.com/api/option-chain-v3"
+            f"?type={opt_type}&symbol={enc_sym}&expiry={url_quote(expiry_str, safe='')}"
+        )
+        chain_bytes, _ = await safe_fetch_bytes(chain_url, timeout=12.0, headers=_NSE_OPT_HEADERS)
+        chain_data = json.loads(chain_bytes.decode("utf-8", errors="replace"))
+        result = parse_nse_option_chain_v3(
+            chain_data,
+            spot_fallback=spot_price,
+            expiry_str=expiry_str,
+            dte=dte,
+            fallback_iv=fallback_iv,
+        )
+        _OPT_CACHE[cache_key] = (now, result)
+        if cb:
+            if result:
+                cb.record_success()
+            else:
+                cb.record_failure("EmptyNSEOptionChain")
+        return result
+    except Exception as exc:  # noqa: BLE001 — third-party boundary
+        if cb:
+            cb.record_failure(type(exc).__name__)
+        _OPT_CACHE[cache_key] = (now, None)
+        return None
+
+
+def clear_india_caches() -> None:
+    """Reset in-memory caches (used by tests)."""
+    global _IPO_CACHE, _SEBI_CACHE
+    _IPO_CACHE = None
+    _SEBI_CACHE = None
+    _OPT_CACHE.clear()
