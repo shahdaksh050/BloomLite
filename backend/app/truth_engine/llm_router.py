@@ -133,8 +133,9 @@ def summarize_with_gemini_guarded(
             "base_url": endpoint, "timeout": 10000, "retry_options": {"attempts": 1}
         })
         model_candidates = [settings.gemini_model]
-        if "gemini-2.5-flash-lite" not in model_candidates:
-            model_candidates.append("gemini-2.5-flash-lite")
+        fallback_model = "gemini-3.5-flash" if settings.gemini_model == "gemini-3.5-flash-lite" else "gemini-3.5-flash-lite"
+        if fallback_model not in model_candidates:
+            model_candidates.append(fallback_model)
         for attempt, active_model in enumerate(model_candidates):
             if reserve_call and not reserve_call():
                 last_notes = ["Gemini refresh budget exhausted"]

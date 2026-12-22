@@ -26,7 +26,7 @@ class Settings(BaseSettings):
 
     # LLM (Gemini primary + deterministic fallback)
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
 
     # Free optional APIs
     fred_api_key: str = ""
