@@ -33,7 +33,10 @@ export interface ImpactBand {
   direction_bias: "POSITIVE" | "NEGATIVE" | "MIXED";
 }
 
+export type Exposure = Pick<ImpactBand, "symbol" | "company_name" | "market" | "sector" | "causal_path">;
+
 export interface VerifiedEvent {
+  exposures?: Exposure[];
   event_id: string;
   category: string;
   region: string;
@@ -83,6 +86,17 @@ export interface TradeSignal {
   target_band_high?: number | null;
   expected_range_pct: [number, number];
   risk_reward_ratio?: number | null;
+  median_return_pct?: number | null;
+  suggested_position_pct?: number | null;
+  cost_round_trip_bps?: number | null;
+  alpha_zscore?: number | null;
+  triangulation_score?: number | null;
+  active_vectors?: number | null;
+  xvary_pillars?: Record<string, number> | null;
+  variant_perception?: string | null;
+  adversarial_case?: string | null;
+  kill_criteria?: string[];
+  evidence_event_ids?: string[];
   derivatives_playbook?: string | null;
   key_drivers: string[];
   key_risks: string[];
@@ -338,6 +352,16 @@ export async function apiGet<T>(path: string): Promise<T> {
 export async function apiPost<T>(path: string, body?: unknown): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     method: "POST",
+    headers: body ? { "Content-Type": "application/json" } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) throw new Error(`API ${res.status}: ${path}`);
+  return res.json();
+}
+
+export async function apiPut<T>(path: string, body?: unknown): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    method: "PUT",
     headers: body ? { "Content-Type": "application/json" } : undefined,
     body: body ? JSON.stringify(body) : undefined,
   });

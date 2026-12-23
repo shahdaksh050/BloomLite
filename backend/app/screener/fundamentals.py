@@ -13,10 +13,11 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from app.adapters.yahoo import yahoo_session
+from app.core.rate_limit import get_cached_payload, is_rate_limit_error, rate_limits, set_cached_payload
 
-# In-memory TTL cache so repeated screener queries respond in <50ms
+# In-memory L1 hot cache on top of persistent SQLite L2 cache (7d TTL)
 _FUND_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
-_CACHE_TTL_SECONDS = 6 * 3600
+_CACHE_TTL_SECONDS = 7 * 24 * 3600
 
 
 def _clean_num(val: Any, *, scale: float = 1.0, positive_only: bool = False) -> float | None:
@@ -40,21 +41,36 @@ def _fetch_one_info(symbol: str) -> dict[str, Any]:
     cached = _FUND_CACHE.get(symbol)
     if cached and (now - cached[0]) < _CACHE_TTL_SECONDS:
         return cached[1]
+    l2 = get_cached_payload("yfinance_info", symbol, "fundamentals")
+    if isinstance(l2, dict) and l2:
+        _FUND_CACHE[symbol] = (now, l2)
+        return l2
+    bucket = rate_limits.get("yfinance_info")
+    if not bucket.acquire_sync(max_wait_seconds=6.0):
+        stale = get_cached_payload("yfinance_info", symbol, "fundamentals", allow_stale=True)
+        return stale if isinstance(stale, dict) else {}
     try:
         import yfinance as yf  # type: ignore
 
         info = yf.Ticker(symbol, session=yahoo_session).info or {}
-        _FUND_CACHE[symbol] = (now, info)
+        if info:
+            _FUND_CACHE[symbol] = (now, info)
+            set_cached_payload("yfinance_info", symbol, "fundamentals", info, ttl_seconds=_CACHE_TTL_SECONDS)
         return info
-    except Exception:
-        logging.getLogger(__name__).exception("Yahoo fundamentals unavailable for %s", symbol)
-        return {}
+    except Exception as exc:  # noqa: BLE001 — third-party boundary
+        if is_rate_limit_error(exc):
+            bucket.record_rate_limit(60.0)
+            logging.getLogger(__name__).warning("Yahoo 429 on fundamentals %s; cooling down 60s", symbol)
+        else:
+            logging.getLogger(__name__).debug("Yahoo fundamentals unavailable for %s: %s", symbol, type(exc).__name__)
+        stale = get_cached_payload("yfinance_info", symbol, "fundamentals", allow_stale=True)
+        return stale if isinstance(stale, dict) else {}
 
 
-def fetch_fundamentals_batch(symbols: list[str], *, max_workers: int = 8) -> dict[str, dict[str, Any]]:
-    """Parallel cached fetch of fundamental info dicts for equities."""
+def fetch_fundamentals_batch(symbols: list[str], *, max_workers: int = 2) -> dict[str, dict[str, Any]]:
+    """Rate-limited L1/L2 cached fetch of fundamental info dicts for equities."""
     eq_syms = [s for s in symbols if not (s.startswith("^") or s.endswith(("=F", "=X")))]
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, min(4, max_workers))) as pool:
         return dict(zip(eq_syms, pool.map(_fetch_one_info, eq_syms), strict=True))
 
 

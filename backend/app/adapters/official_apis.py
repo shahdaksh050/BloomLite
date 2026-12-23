@@ -25,6 +25,9 @@ from app.core.security import safe_fetch_bytes, sanitize_untrusted_text, sha256_
 
 # --- FRED (Federal Reserve Economic Data) ---
 FRED_SERIES: list[tuple[str, str, str]] = [
+    ("DGS1MO", "US 1M Treasury Yield", "%"),
+    ("DGS2MO", "US 2M Treasury Yield", "%"),
+    ("DGS3MO", "US 3M Treasury Yield", "%"),
     ("DGS10", "US 10Y Treasury Yield", "%"),
     ("DFF", "Fed Funds Rate", "%"),
     ("T10YIE", "10Y Breakeven Inflation", "%"),

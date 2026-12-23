@@ -95,30 +95,72 @@ PUBLIC_NEWS_FEEDS: list[dict] = [
         "region": "Global",
         "category": "MACRO",
     },
+    {
+        "source_id": "fed_press_releases",
+        "name": "Federal Reserve Press Releases",
+        "url": "https://www.federalreserve.gov/feeds/press_all.xml",
+        "tier": SourceTier.T1_REGULATORY,
+        "region": "United States",
+        "category": "MACRO",
+    },
+    {
+        "source_id": "dw_world",
+        "name": "DW World News",
+        "url": "https://rss.dw.com/rdf/rss-en-world",
+        "tier": SourceTier.T3_CORROBORATED_WIRE,
+        "region": "Global",
+        "category": "GEOPOLITICS",
+    },
+    {
+        "source_id": "france24_me",
+        "name": "France 24 Middle East",
+        "url": "https://www.france24.com/en/middle-east/rss",
+        "tier": SourceTier.T3_CORROBORATED_WIRE,
+        "region": "Middle East",
+        "category": "GEOPOLITICS",
+    },
+    {
+        "source_id": "npr_world",
+        "name": "NPR World News",
+        "url": "https://feeds.npr.org/1004/rss.xml",
+        "tier": SourceTier.T3_CORROBORATED_WIRE,
+        "region": "Global",
+        "category": "GEOPOLITICS",
+    },
+    {
+        "source_id": "livemint_markets",
+        "name": "LiveMint Markets (India)",
+        "url": "https://www.livemint.com/rss/markets",
+        "tier": SourceTier.T3_CORROBORATED_WIRE,
+        "region": "India",
+        "category": "MACRO",
+    },
+    {
+        "source_id": "business_standard_mkts",
+        "name": "Business Standard Markets",
+        "url": "https://www.business-standard.com/rss/markets-106.rss",
+        "tier": SourceTier.T3_CORROBORATED_WIRE,
+        "region": "India",
+        "category": "MACRO",
+    },
 ]
 
 
 CHOKEPOINT_KEYWORDS: dict[str, tuple[str, ...]] = {
-    "STRAIT_OF_HORMUZ": ("hormuz", "strait of hormuz", "persian gulf", "tanker", "opec"),
-    "RED_SEA_BAB_EL_MANDEB": ("red sea", "houthi", "bab el-mandeb", "bab al-mandab", "shipping attack"),
-    "SUEZ_CANAL": ("suez", "egypt canal", "mediterranean shipping"),
-    "STRAIT_OF_MALACCA": ("malacca", "south china sea"),
-    "TAIWAN_STRAIT": ("taiwan strait", "tsmc", "china military", "chip war", "semiconductor export"),
+    "STRAIT_OF_HORMUZ": ("hormuz", "persian gulf"),
+    "RED_SEA_BAB_EL_MANDEB": ("red sea", "bab el-mandeb", "bab al-mandab", "bab al-mandeb"),
+    "SUEZ_CANAL": ("suez", "egypt canal"),
+    "STRAIT_OF_MALACCA": ("malacca",),
+    "TAIWAN_STRAIT": ("taiwan strait",),
 }
-
-_MARITIME_OR_CONFLICT_CTX = (
-    "oil", "crude", "brent", "ship", "vessel", "tanker", "freight", "blockade",
-    "missile", "airstrike", "strike", "attack", "navy", "naval", "sanction", "drone",
-    "nuclear", "port", "refinery", "pipeline", "cargo", "strait", "military", "war",
-)
 
 SHOCK_TAG_KEYWORDS: dict[str, tuple[str, ...]] = {
     "BRENT_CRUDE": ("oil", "crude", "brent", "opec", "petroleum", "refinery", "pipeline", "hormuz"),
     "CONTAINER_FREIGHT": ("shipping", "freight", "container", "vessel", "red sea", "suez", "port strike"),
     "DEFENSE_SPEND": ("missile", "airstrike", "military", "defense", "defence", "nato", "drone", "air force", "defense bill", "weapons"),
     "GOLD_SAFE_HAVEN": ("gold", "bullion", "safe haven", "sanction", "tariff"),
-    "RISK_OFF_VOL": ("crash", "plunge", "selloff", "panic", "vix", "crisis", "tariff", "blockade"),
-    "RATE_EXPECTATIONS": ("fed ", "federal reserve", "rbi", "interest rate", "inflation", "cpi", "powell", "rate cut", "rate hike", "bond yield", "treasury yield"),
+    "RISK_OFF_VOL": ("market crash", "market selloff", "risk-off", "vix", "financial crisis", "tariff"),
+    "RATE_EXPECTATIONS": ("interest rate", "inflation", "cpi", "rate cut", "rate hike", "bond yield", "treasury yield", "hawkish", "dovish"),
     "SEMI_SUPPLY": ("chip", "semiconductor", "nvidia", "tsmc", "asml", "export control", "ai ban", "export restriction"),
 }
 
@@ -150,32 +192,32 @@ def headline_cluster_tokens(title: str) -> set[str]:
 
 
 def headlines_corroborate(tokens_a: set[str], tokens_b: set[str]) -> bool:
-    """True when two independent publisher headlines strongly describe the same story."""
+    """True when two independent publisher headlines/excerpts describe the same story."""
     if len(tokens_a) < 3 or len(tokens_b) < 3:
         return False
     overlap = len(tokens_a & tokens_b)
     if overlap < 3:
         return False
     jaccard = overlap / len(tokens_a | tokens_b)
-    return jaccard >= 0.34 or overlap >= 4
+    return jaccard >= 0.30 or (overlap >= 4 and overlap / min(len(tokens_a), len(tokens_b)) >= 0.6)
 
 
 def classify_event_tags(text: str) -> tuple[list[str], list[str], list[str], float, float | None, float | None]:
     """Deterministically extract chokepoints, macro shock tags, sectors, severity magnitude & map coords."""
-    low = text.lower()
+    low = re.sub(r"\b(?:west bank|river bank|food bank|blood bank)\b", " ", text.lower())
 
     def matches(keyword: str) -> bool:
         return bool(re.search(r"\b" + re.escape(keyword.strip()) + r"(?:s|es|ed|ing|ion)?\b", low))
 
-    has_market_or_strike_ctx = any(matches(k) for k in _MARITIME_OR_CONFLICT_CTX)
+    # Route names take precedence. A generic tanker, chip company or country is not a route.
     cps = [cp for cp, kws in CHOKEPOINT_KEYWORDS.items() if any(matches(k) for k in kws)]
-    # Require explicit market/maritime/strike context for country-level Iran/Yemen/Taiwan mentions
-    if "STRAIT_OF_HORMUZ" not in cps and matches("iran") and has_market_or_strike_ctx and any(matches(k) for k in ("oil", "crude", "brent", "ship", "vessel", "tanker", "strait", "blockade", "missile", "airstrike", "strike")):
-        cps.append("STRAIT_OF_HORMUZ")
-    if "RED_SEA_BAB_EL_MANDEB" not in cps and matches("yemen") and any(matches(k) for k in ("ship", "vessel", "tanker", "attack", "missile", "strike", "houthi", "freight", "cargo")):
-        cps.append("RED_SEA_BAB_EL_MANDEB")
-    if "TAIWAN_STRAIT" not in cps and matches("taiwan") and any(matches(k) for k in ("chip", "semiconductor", "tsmc", "blockade", "missile", "invasion", "military", "export")):
-        cps.append("TAIWAN_STRAIT")
+    if not cps and any(matches(k) for k in ("tanker", "ship", "shipping", "vessel", "naval blockade")):
+        if matches("houthi") or matches("yemen"):
+            cps.append("RED_SEA_BAB_EL_MANDEB")
+        elif matches("iran") and any(matches(k) for k in ("strait", "blockade", "gulf")):
+            cps.append("STRAIT_OF_HORMUZ")
+        elif matches("taiwan") and matches("blockade"):
+            cps.append("TAIWAN_STRAIT")
 
     tags = [tg for tg, kws in SHOCK_TAG_KEYWORDS.items() if any(matches(k) for k in kws)]
     # If Hormuz/Red Sea genuinely triggered with maritime/energy context, ensure oil/freight tag exists
@@ -197,11 +239,11 @@ def classify_event_tags(text: str) -> tuple[list[str], list[str], list[str], flo
         sectors.extend(["BANKING", "TECH_IT", "AUTO_EV"])
     if "GOLD_SAFE_HAVEN" in tags:
         sectors.append("SAFE_HAVEN_GOLD")
-    if any(matches(k) for k in ("pharma", "fda", "drug", "hospital")):
+    if any(matches(k) for k in ("pharma", "fda", "drug approval", "hospital stock")):
         sectors.append("PHARMA")
     if any(matches(k) for k in ("bank", "rbi", "jpmorgan", "hdfc", "credit", "loan")):
         sectors.append("BANKING")
-    if any(matches(k) for k in ("auto", "ev", "tesla", "car", "battery")):
+    if any(matches(k) for k in ("automaker", "ev", "tesla", "car sales", "auto industry", "battery")):
         sectors.append("AUTO_EV")
     sectors = list(dict.fromkeys(sectors))
 

@@ -3,9 +3,14 @@
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useFeed } from "@/lib/useFeed";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft, Check, Copy } from "lucide-react";
+import { PaperTradeDrawer, type TradeDraft } from "@/components/PaperTradeDrawer";
+import { PricedInCard } from "@/components/PricedInCard";
+import { HedgeFinder } from "@/components/ResearchCalendar";
+import { useState } from "react";
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { type ImpactBand, type MarketQuote, type TradeSignal, type VerifiedEvent } from "@/lib/api";
+import { SignalResearch } from "@/components/SignalResearch";
 import { SignalPill, TrustBadge } from "@/components/Badges";
 import { LayeredEventCard } from "@/components/LayeredEventCard";
 
@@ -21,6 +26,8 @@ interface StockDetail {
 export default function StockPage() {
   const params = useParams<{ symbol: string }>();
   const symbol = decodeURIComponent(params.symbol);
+  const [copied, setCopied] = useState(false);
+  const [draft, setDraft] = useState<TradeDraft | null>(null);
 
   const { data, error } = useFeed<StockDetail>(`/api/stocks/${encodeURIComponent(symbol)}`);
   if (error) return <p role="alert">{error}</p>;
@@ -30,11 +37,68 @@ export default function StockPage() {
   const chartData = data.series.map((v, i) => ({ bar: i + 1, price: v }));
   const positive = data.quote.change_pct >= 0;
 
+  async function handleCopy() {
+    try {
+      await navigator.clipboard.writeText(symbol);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      /* ignore clipboard denial */
+    }
+  }
+
+  const openPaperTrade = () => {
+    const px = data.quote.price;
+    const isShort = data.signal?.action.includes("BEARISH") ?? false;
+    const stopPx = data.signal?.invalidation_price ?? Number((px * (isShort ? 1.06 : 0.94)).toFixed(2));
+    const tgtPx = data.signal?.expected_range_pct
+      ? Number((px * (1 + (isShort ? data.signal.expected_range_pct[0] : Math.max(4, data.signal.expected_range_pct[1])) / 100)).toFixed(2))
+      : Number((px * (isShort ? 0.88 : 1.12)).toFixed(2));
+    setDraft({
+      symbol: data.quote.symbol,
+      company_name: data.quote.name,
+      market: data.quote.market === "IN" ? "IN" : "US",
+      sector: data.quote.sector,
+      side: isShort ? "SHORT" : "LONG",
+      entry_price: px,
+      stop_price: stopPx,
+      target_price: tgtPx,
+      signal_id: data.signal?.signal_id ?? null,
+    });
+  };
+
   return (
     <div className="space-y-4">
-      <Link href="/" className="inline-flex items-center gap-1.5 text-xs text-[#9aa1ac] hover:text-[#eceef1]">
-        <ArrowLeft className="h-3.5 w-3.5" /> Overview
-      </Link>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Link href="/" className="inline-flex items-center gap-1.5 text-xs text-[#9aa1ac] hover:text-[#eceef1]">
+          <ArrowLeft className="h-3.5 w-3.5" /> Overview
+        </Link>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void handleCopy()}
+            className="inline-flex items-center gap-1 rounded-md border border-[#23272f] bg-[#111317] px-2.5 py-1 text-[11px] font-mono text-[#9aa1ac] hover:text-[#eceef1] cursor-pointer"
+          >
+            {copied ? <Check className="h-3 w-3 text-[#10b981]" aria-hidden="true" /> : <Copy className="h-3 w-3" aria-hidden="true" />}
+            {copied ? "Copied" : "Copy"}
+          </button>
+          <Link
+            href={`/derivatives?symbol=${encodeURIComponent(symbol)}`}
+            className="rounded-md border border-[#23272f] bg-[#111317] px-2.5 py-1 text-[11px] text-[#abb2bd] hover:text-[#eceef1]"
+          >
+            Options chain
+          </Link>
+          {!data.quote.symbol.startsWith("^") && !data.quote.symbol.endsWith("=F") && !data.quote.symbol.endsWith("=X") && (
+            <button
+              type="button"
+              onClick={openPaperTrade}
+              className="rounded-md bg-[#eceef1] hover:bg-white text-[#0a0b0d] px-3 py-1 text-[11px] font-semibold cursor-pointer"
+            >
+              Paper Trade
+            </button>
+          )}
+        </div>
+      </div>
 
       <div className="flex flex-wrap items-end justify-between gap-4 pb-3 border-b border-[#1c2027]">
         <div>
@@ -62,18 +126,7 @@ export default function StockPage() {
             <span className="text-[13px] font-semibold text-[#eceef1]">Research Signal</span>
             <SignalPill signal={data.signal} />
           </div>
-          {data.signal.action === "INSUFFICIENT_DATA" ? (
-            <p className="text-xs text-[#eab308]">{data.signal.key_risks[0]}</p>
-          ) : <div className="text-xs font-mono text-[#9aa1ac] tabular-nums">
-            Entry {data.signal.entry_zone_low?.toLocaleString()}–{data.signal.entry_zone_high?.toLocaleString()} ·{" "}
-            <span className="text-[#f87171]">Stop {data.signal.invalidation_price?.toLocaleString()}</span> ·{" "}
-            Band {data.signal.expected_range_pct[0].toFixed(1)}% / {data.signal.expected_range_pct[1].toFixed(1)}%
-            {" "}· R:R {data.signal.risk_reward_ratio} · {data.signal.horizon}
-          </div>}
-          {data.signal.action !== "INSUFFICIENT_DATA" && data.signal.key_drivers.map((driver) => <p key={driver} className="text-xs text-[#9aa1ac]">{driver}</p>)}
-          {data.signal.derivatives_playbook && (
-            <div className="text-xs text-[#eceef1]">{data.signal.derivatives_playbook}</div>
-          )}
+          <SignalResearch signal={data.signal} />
         </div>
       )}
 
@@ -110,9 +163,15 @@ export default function StockPage() {
         </div>
       )}
 
+      <PricedInCard symbol={symbol} />
+      <HedgeFinder symbol={symbol} />
+
       <section className="terminal-panel overflow-hidden">
-        <div className="px-4 py-3 border-b border-[#23272f]">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-[#23272f]">
           <h2 className="text-[13px] font-semibold text-[#eceef1]">Related Events</h2>
+          <Link prefetch={false} className="text-xs hover:underline" href={`/gods-eye?stock=${encodeURIComponent(symbol)}`}>
+            Compare geopolitical exposure →
+          </Link>
         </div>
         {data.events.length === 0 ? (
           <div className="p-4 text-xs text-[#929ba9]">No active events mapped directly to {symbol}.</div>
@@ -120,6 +179,7 @@ export default function StockPage() {
           data.events.map((ev) => <LayeredEventCard key={ev.event_id} event={ev} />)
         )}
       </section>
+      <PaperTradeDrawer draft={draft} onClose={() => setDraft(null)} />
     </div>
   );
 }

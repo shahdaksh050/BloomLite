@@ -1,5 +1,7 @@
 "use client";
 
+import { QuantDiagnostics } from "@/components/QuantDiagnostics";
+import { PostTradeForensics } from "@/components/PostTradeForensics";
 import { useFeed } from "@/lib/useFeed";
 import { CheckCircle2, ShieldAlert } from "lucide-react";
 
@@ -18,6 +20,20 @@ interface CalibrationData {
   challenger_p_value: number | null;
   challenger_coverage: number | null;
   chain_integrity_ok: boolean;
+  asaci_status: string;
+  asaci_alpha_lo: number;
+  asaci_alpha_hi: number;
+  asaci_miss_lo?: number | null;
+  asaci_miss_hi?: number | null;
+  directional_samples: number;
+  deflated_sharpe_prob: number | null;
+  offline_challenger_21d?: {
+    status: string;
+    scale_lo: number;
+    scale_hi: number;
+    artifact_sha256_short: string;
+    cpcv_mean_ic: number;
+  } | null;
   source_trust: {
     source_id: string;
     source_tier: string;
@@ -27,6 +43,9 @@ interface CalibrationData {
   }[];
   recent_ledger_entries: {
     prediction_id: string;
+    horizon: string;
+    sessions_remaining?: number | null;
+    resolved?: boolean;
     symbol: string;
     action: string;
     conviction: number;
@@ -36,6 +55,8 @@ interface CalibrationData {
   }[];
 }
 
+const percent = (value?: number | null) => value == null ? "—" : `${(value * 100).toFixed(1)}%`;
+
 export default function CalibrationPage() {
 
   const { data, error } = useFeed<CalibrationData>("/api/calibration");
@@ -43,8 +64,9 @@ export default function CalibrationPage() {
 
   if (!data) return <div className="text-xs font-mono text-[#929ba9] py-16 text-center">Loading calibration ledger...</div>;
 
+  const offline = data.offline_challenger_21d;
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 tabular-nums">
       <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#1c2027]">
         <div>
           <h1 className="text-lg font-semibold text-[#eceef1]">Calibration &amp; Audit Ledger</h1>
@@ -74,7 +96,7 @@ export default function CalibrationPage() {
           ["Accuracy", data.resolved_predictions > 0 ? `${data.directional_accuracy_pct}%` : "—"],
           ["Brier", data.resolved_predictions > 0 ? data.brier_score.toFixed(4) : "—"],
           ["80% Cov", data.resolved_predictions > 0 ? `${data.empirical_80_coverage_pct}%` : "—"],
-          ["Win Rate", data.resolved_predictions > 0 ? `${data.signal_win_rate_pct}%` : "—"],
+          ["Win Rate", data.directional_samples > 0 ? `${data.signal_win_rate_pct}%` : "—"],
         ].map(([label, val]) => (
           <div key={label} className="terminal-panel px-3.5 py-3">
             <div className="text-[10px] uppercase tracking-wider text-[#929ba9]">{label}</div>
@@ -88,6 +110,36 @@ export default function CalibrationPage() {
           Awaiting elapsed prediction horizons ({data.pending_predictions} pending). Accuracy, Brier score, coverage, and win rate appear automatically once outcomes mature.
         </div>
       )}
+
+      <div className="terminal-panel grid md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-[#23272f] text-xs text-[#abb2bd]">
+        <section className="space-y-2 p-4">
+          <h2 className="font-semibold text-[13px] text-[#eceef1]">Adaptive coverage · ASACI</h2>
+          <div className="font-mono text-[11px]">{data.asaci_status}</div>
+          <dl className="grid grid-cols-2 gap-3">
+            <div><dt>Lower / upper α</dt>
+              <dd className="font-mono text-[#eceef1] mt-1">{percent(data.asaci_alpha_lo)} / {percent(data.asaci_alpha_hi)}</dd></div>
+            <div><dt>Observed misses</dt>
+              <dd className="font-mono text-[#eceef1] mt-1">{percent(data.asaci_miss_lo)} / {percent(data.asaci_miss_hi)}</dd></div>
+          </dl>
+          <p className="leading-5">{data.resolved_predictions ? "Each tail targets a 10% miss rate." : "Initial settings. Miss rates need resolved forecasts."}</p>
+        </section>
+        <section className="space-y-2 p-4">
+          <h2 className="font-semibold text-[13px] text-[#eceef1]">Deflated Sharpe probability</h2>
+          <p className="font-mono text-lg text-[#eceef1]">{percent(data.deflated_sharpe_prob)}</p>
+          <p className="leading-5">{data.directional_samples ?? 0} directional outcomes · {data.deflated_sharpe_prob == null
+            ? "Requires at least 10 directional outcomes."
+            : "Adjusted for sample size, return distribution and multiple trials."}</p>
+        </section>
+        <section className="space-y-2 p-4">
+          <h2 className="font-semibold text-[13px] text-[#eceef1]">21d factor bands · Offline</h2>
+          {offline ? <>
+            <p className="font-mono text-[11px]">{offline.status} · {offline.artifact_sha256_short}</p>
+            <p className="text-[#eceef1] font-mono">Low ×{offline.scale_lo} · High ×{offline.scale_hi}</p>
+            <p>Cross-validation mean IC {offline.cpcv_mean_ic.toFixed(4)}</p>
+          </> : <p>Using baseline widths. No qualified offline model loaded.</p>}
+          <p className="text-[11px]">Live challenger evaluation runs separately.</p>
+        </section>
+      </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className="terminal-panel overflow-hidden">
@@ -118,21 +170,27 @@ export default function CalibrationPage() {
             <h2 className="text-[13px] font-semibold text-[#eceef1]">Recent Immutable Ledger</h2>
             <span className="text-[10px] font-mono text-[#929ba9]">{data.champion_version}</span>
           </div>
+          <p className="px-4 py-2 text-[11px] text-[#abb2bd]">
+            Counts completed SPY or Nifty sessions. New directional outcomes deduct estimated round-trip costs.
+            Forecast accuracy uses gross price returns.
+          </p>
           <table className="w-full text-[11.5px] font-mono tabular-nums">
             <thead className="text-[10px] uppercase text-[#929ba9] border-b border-[#1c2027]">
               <tr>
                 <th className="px-4 py-2 text-left">Symbol</th>
                 <th className="px-2 py-2 text-left">Signal</th>
                 <th className="px-2 py-2 text-right">Band</th>
+                <th className="px-2 py-2 text-right">Sessions left</th>
                 <th className="px-4 py-2 text-right">Hash</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#1a1e25]">
               {data.recent_ledger_entries.map((r) => (
                 <tr key={r.prediction_id}>
-                  <td className="px-4 py-2 text-[#eceef1]">{r.symbol}</td>
+                  <td className="px-4 py-2 text-[#eceef1]">{r.symbol} <span className="text-[#9aa1ac]">{r.horizon}</span></td>
                   <td className="px-2 py-2 text-[#9aa1ac]">{r.action}</td>
                   <td className="px-2 py-2 text-right text-[#9aa1ac]">{r.p10_pct.toFixed(1)}..{r.p90_pct.toFixed(1)}%</td>
+                  <td className="px-2 py-2 text-right">{r.resolved ? "Scored" : r.sessions_remaining ?? "—"}</td>
                   <td className="px-4 py-2 text-right text-[#929ba9]">{r.row_hash_short}</td>
                 </tr>
               ))}
@@ -140,6 +198,9 @@ export default function CalibrationPage() {
           </table>
         </div>
       </div>
+
+      <PostTradeForensics />
+      <QuantDiagnostics />
     </div>
   );
 }

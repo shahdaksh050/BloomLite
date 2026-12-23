@@ -3,14 +3,16 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
-import { Bell, RefreshCw, ShieldCheck } from "lucide-react";
+import { Bell, RefreshCw, Search, ShieldCheck } from "lucide-react";
 import { WS_BASE, apiPost } from "@/lib/api";
+import { CommandPalette } from "./CommandPalette";
 
 const NAV_ITEMS = [
   { href: "/", label: "Overview" },
   { href: "/screener", label: "Screener" },
   { href: "/gods-eye", label: "Geopolitics" },
   { href: "/signals", label: "Signals" },
+  { href: "/portfolio", label: "Portfolio" },
   { href: "/ipos", label: "IPOs" },
   { href: "/derivatives", label: "Derivatives" },
   { href: "/calibration", label: "Calibration" },
@@ -21,12 +23,34 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [wsOk, setWsOk] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [toast, setToast] = useState("");
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<number>(() => Date.now());
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const t = window.setInterval(() => setNowMs(Date.now()), 15000);
+    return () => window.clearInterval(t);
+  }, []);
+
+  const flashToast = (msg: string, ms = 3500) => {
+    setToast(msg);
+    window.setTimeout(() => setToast(""), ms);
+  };
+
+  const syncAge = (() => {
+    const sec = Math.max(0, Math.floor((nowMs - lastSyncedAt) / 1000));
+    if (sec < 60) return `${sec}s ago`;
+    return `${Math.floor(sec / 60)}m ago`;
+  })();
 
   useEffect(() => {
     let ws: WebSocket | undefined;
     let retry: number | undefined;
     let closed = false;
-    const refresh = () => window.dispatchEvent(new Event("bloomlite-refresh"));
+    const refresh = () => {
+      setLastSyncedAt(Date.now());
+      window.dispatchEvent(new Event("bloomlite-refresh"));
+    };
     function reconnect() {
       if (closed) return;
       setWsOk(false);
@@ -46,6 +70,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           if (message.type === "shock") {
             setToast(message.data.eli10_explanation);
             window.setTimeout(() => setToast(""), 8000);
+          }
+          if (message.type === "kill_alert") {
+            setToast(`${message.data.title} — ${message.data.description}`);
+            window.setTimeout(() => setToast(""), 10000);
           }
         };
         ws.onclose = reconnect;
@@ -127,12 +155,26 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              aria-label="Quick search (Ctrl+K)"
+              onClick={() => setPaletteOpen(true)}
+              className="h-8 inline-flex items-center gap-2 rounded-md border border-[#23272f] bg-[#111317] hover:bg-[#171a20] hover:border-[#323844] text-[#9aa1ac] hover:text-[#eceef1] px-2.5 text-[11.5px] transition-colors cursor-pointer"
+            >
+              <Search className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="hidden xl:inline text-[#646b78]">Search…</span>
+              <kbd className="hidden xl:inline rounded border border-[#23272f] bg-[#0a0b0d] px-1 py-px text-[9.5px] font-mono text-[#929ba9]">
+                ⌘K
+              </kbd>
+            </button>
+
             <span
-              className="hidden sm:inline-flex items-center gap-1.5 px-2 py-1 text-[11px] font-mono text-[#9aa1ac]"
-              title={wsOk ? "WebSocket connected" : "HTTP polling fallback"}
+              className="hidden sm:inline-flex items-center gap-1.5 px-2 py-1 text-[11px] font-mono text-[#9aa1ac] tabular-nums"
+              title={wsOk ? `WebSocket connected · synced ${syncAge}` : `HTTP polling fallback · synced ${syncAge}`}
             >
               <span className={`h-1.5 w-1.5 rounded-full ${wsOk ? "bg-[#10b981]" : "bg-[#eab308]"}`} />
               {wsOk ? "WS" : "POLL"}
+              <span className="hidden xl:inline text-[#646b78]">· {syncAge}</span>
             </span>
 
             <button
@@ -185,12 +227,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         {children}
       </main>
 
+      <CommandPalette
+        open={paletteOpen}
+        onOpenChange={setPaletteOpen}
+        onToast={(m) => flashToast(m, 4000)}
+        onRefresh={() => void handleRefresh()}
+      />
+
       <footer className="max-w-[1440px] w-full mx-auto px-4 md:px-6 py-4 border-t border-[#1b1f26] flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#929ba9]">
         <span className="inline-flex items-center gap-1.5">
           <ShieldCheck className="h-3.5 w-3.5 text-[#10b981]" />
           Personal Research Signal — Not SEBI/SEC Registered Advice
         </span>
-        <span className="font-mono">v0.4</span>
+        <span className="font-mono">v0.5</span>
       </footer>
     </div>
   );

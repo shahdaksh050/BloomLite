@@ -22,6 +22,7 @@ def bsm_price_greeks(
     r: float,
     sigma: float,
     option_type: str = "C",
+    q: float = 0.0,
 ) -> dict[str, float]:
     """Compute exact European Black-Scholes-Merton price & Greeks."""
     t = max(t_years, 1e-4)
@@ -30,27 +31,34 @@ def bsm_price_greeks(
     k = max(strike, 1e-4)
     sqrt_t = math.sqrt(t)
 
-    d1 = (math.log(s / k) + (r + 0.5 * vol * vol) * t) / (vol * sqrt_t)
+    discount = math.exp(-q * t)
+    prepaid = s * discount
+    d1 = (math.log(s / k) + (r - q + 0.5 * vol * vol) * t) / (vol * sqrt_t)
     d2 = d1 - vol * sqrt_t
-    pdf_d1 = float(norm.pdf(d1))
+    pdf_d1 = discount * float(norm.pdf(d1))
 
     if option_type.upper() == "C":
-        price = s * float(norm.cdf(d1)) - k * math.exp(-r * t) * float(norm.cdf(d2))
-        delta = float(norm.cdf(d1))
+        price = prepaid * float(norm.cdf(d1)) - k * math.exp(-r * t) * float(norm.cdf(d2))
+        delta = discount * float(norm.cdf(d1))
         theta = (
             -(s * pdf_d1 * vol) / (2 * sqrt_t)
             - r * k * math.exp(-r * t) * float(norm.cdf(d2))
         ) / 365.0
     else:
-        price = k * math.exp(-r * t) * float(norm.cdf(-d2)) - s * float(norm.cdf(-d1))
-        delta = float(norm.cdf(d1)) - 1.0
+        price = k * math.exp(-r * t) * float(norm.cdf(-d2)) - prepaid * float(norm.cdf(-d1))
+        delta = -discount * float(norm.cdf(-d1))
         theta = (
             -(s * pdf_d1 * vol) / (2 * sqrt_t)
             + r * k * math.exp(-r * t) * float(norm.cdf(-d2))
         ) / 365.0
 
+    theta += q * s * delta / 365
     gamma = pdf_d1 / (s * vol * sqrt_t)
     vega = (s * pdf_d1 * sqrt_t) / 100.0  # per 1% IV move
+    # Vanna = dDelta / dSigma (per 1% IV move) = -phi(d1) * d2 / sigma * 0.01
+    vanna = (-pdf_d1 * d2 / vol) * 0.01
+    # Charm = -dDelta / dTau per calendar day toward expiry.
+    charm = (q * delta - pdf_d1 * (2 * (r - q) * t - d2 * vol * sqrt_t) / (2 * t * vol * sqrt_t)) / 365
 
     return {
         "price": round(max(0.0, price), 2),
@@ -58,6 +66,8 @@ def bsm_price_greeks(
         "gamma": round(gamma, 6),
         "theta": round(theta, 3),
         "vega": round(vega, 3),
+        "vanna": round(vanna, 5),
+        "charm": round(charm, 5),
     }
 
 
@@ -120,6 +130,7 @@ def build_options_summary(
     spot_price: float,
     base_iv: float = 0.22,
     risk_free_rate: float | None = None,
+    dividend_yield: float = 0.0,
     days_to_expiry: int = 14,
     oi_rows: list[dict] | None = None,
     freshness_label: FreshnessLabel = FreshnessLabel.DELAYED_15M,
@@ -171,6 +182,8 @@ def build_options_summary(
     total_call_oi = 0
     total_put_oi = 0
     net_gex_total = 0.0
+    net_vanna_total = 0.0
+    net_charm_total = 0.0
     mp_input: list[tuple[float, int, int]] = []
 
     for row in sorted(oi_rows, key=lambda x: x["strike"]):
@@ -180,8 +193,8 @@ def build_options_summary(
         c_iv = float(row.get("call_iv", base_iv))
         p_iv = float(row.get("put_iv", base_iv))
 
-        cg = bsm_price_greeks(spot_price, k, t_years, r, c_iv, "C")
-        pg = bsm_price_greeks(spot_price, k, t_years, r, p_iv, "P")
+        cg = bsm_price_greeks(spot_price, k, t_years, r, c_iv, "C", dividend_yield)
+        pg = bsm_price_greeks(spot_price, k, t_years, r, p_iv, "P", dividend_yield)
 
         c_market = row.get("call_last")
         p_market = row.get("put_last")
@@ -192,10 +205,15 @@ def build_options_summary(
         c_gex = round(cg["gamma"] * c_oi * (spot_price**2) * 0.01, 2)
         p_gex = round(-pg["gamma"] * p_oi * (spot_price**2) * 0.01, 2)
         net_gex = round(c_gex + p_gex, 2)
+        # Dealer Vanna / Charm exposure (dealer assumed short calls, short puts w/ standard sign convention)
+        vanna_exp = (cg["vanna"] * c_oi - pg["vanna"] * p_oi) * spot_price * 0.01
+        charm_exp = (cg["charm"] * c_oi - pg["charm"] * p_oi) * spot_price * 0.01
 
         total_call_oi += c_oi
         total_put_oi += p_oi
         net_gex_total += net_gex
+        net_vanna_total += vanna_exp
+        net_charm_total += charm_exp
         mp_input.append((k, c_oi, p_oi))
 
         strikes.append(
@@ -211,6 +229,10 @@ def build_options_summary(
                 put_gamma=pg["gamma"],
                 call_theta=cg["theta"],
                 call_vega=cg["vega"],
+                call_vanna=cg["vanna"],
+                put_vanna=pg["vanna"],
+                call_charm=cg["charm"],
+                put_charm=pg["charm"],
                 call_gex=c_gex,
                 put_gex=p_gex,
                 net_gex=net_gex,
@@ -226,13 +248,38 @@ def build_options_summary(
     pcr = round(total_put_oi / max(total_call_oi, 1), 2)
     regime = "POSITIVE_GAMMA_PINNING" if net_gex_total >= 0 else "NEGATIVE_GAMMA_AMPLIFYING"
 
-    fv = round(spot_price * math.exp(r * t_years), 2)
+    fv = round(spot_price * math.exp((r - dividend_yield) * t_years), 2)
     fut_px = futures_market_price if futures_market_price else fv
     basis_pct = round((fut_px - spot_price) / max(spot_price, 1e-4) * 100.0, 3)
 
     # Enhanced Screener F&O metrics (Opstra / Sensibull / Unusual Whales)
     safe_spot = max(spot_price, 1e-4)
     atm_iv_pct = round(atm_iv_override_pct, 2) if atm_iv_override_pct is not None else round(base_iv * 100.0, 2)
+    # 25-Delta Put-Call Skew & Variance Risk Premium (VRP = IV - RV)
+    inputs = {float(row["strike"]): row for row in oi_rows}
+    def nearest_delta(side: str) -> OptionStrike | None:
+        candidates = [
+            s for s in strikes if inputs[s.strike].get(f"{side}_iv_observed", True)
+        ]
+        def distance(s: OptionStrike) -> float:
+            delta = s.put_delta if side == "put" else s.call_delta
+            return abs(abs(delta) - 0.25)
+        closest = min(candidates, key=distance, default=None)
+        return closest if closest and distance(closest) <= 0.10 else None
+
+    put_25 = nearest_delta("put")
+    call_25 = nearest_delta("call")
+    skew_25d_pct = (
+        round(put_25.put_iv - call_25.call_iv, 2)
+        if (put_25 is not None and call_25 is not None)
+        else None
+    )
+    vrp_pct = round(atm_iv_pct - realized_vol_pct, 2) if (realized_vol_pct is not None and realized_vol_pct > 0) else None
+    vanna_regime = (
+        "SUPPORTIVE_VANNA"
+        if net_vanna_total > 0 and (vrp_pct is None or vrp_pct >= -2.0)
+        else ("PRESSURE_VANNA" if net_vanna_total < -1e-2 else "NEUTRAL")
+    )
     if realized_vol_pct is not None and realized_vol_pct > 2.0:
         low_iv = max(8.0, realized_vol_pct * 0.65)
         high_iv = max(low_iv + 10.0, realized_vol_pct * 1.65)
@@ -272,17 +319,19 @@ def build_options_summary(
         else f"Heavy call OI at {call_wall:,.0f} (below spot)"
     )
 
+    vrp_txt = f" • VRP {vrp_pct:+.1f} pts" if vrp_pct is not None else ""
+    skew_txt = f" • 25Δ skew {skew_25d_pct:+.1f}" if skew_25d_pct is not None else ""
     if regime == "POSITIVE_GAMMA_PINNING":
         eli10 = (
             f"Big options dealers act like shock absorbers around {max_pain:,.0f}. "
             f"{call_wall_desc} and {put_wall_desc}. "
-            f"PCR is {pcr:.2f} • {oi_quadrant.replace('_', ' ').title()}."
+            f"PCR is {pcr:.2f} • {oi_quadrant.replace('_', ' ').title()}{vrp_txt}{skew_txt}."
         )
     else:
         eli10 = (
             f"Negative gamma: moves can accelerate faster! "
             f"Watch Gamma Flip at {gamma_flip:,.0f}; {call_wall_desc.lower()}, {put_wall_desc}. "
-            f"PCR is {pcr:.2f} • {oi_quadrant.replace('_', ' ').title()}."
+            f"PCR is {pcr:.2f} • {oi_quadrant.replace('_', ' ').title()}{vrp_txt}{skew_txt}."
         )
 
     return OptionsSummary(
@@ -297,6 +346,11 @@ def build_options_summary(
         put_wall=put_wall,
         pcr_oi=pcr,
         net_gex_total=round(net_gex_total, 2),
+        net_vanna_total=round(net_vanna_total, 2),
+        net_charm_total=round(net_charm_total, 2),
+        skew_25d_pct=skew_25d_pct,
+        vrp_pct=vrp_pct,
+        vanna_regime=vanna_regime,
         dealer_regime=regime,
         futures_fair_value=fv,
         futures_basis_pct=basis_pct,

@@ -1,0 +1,139 @@
+{
+  "title": "BloomLite — Terminal Observability & Quant Health",
+  "uid": "bloomlite-terminal-v1",
+  "tags": ["bloomlite", "trading", "quant", "red", "mlops"],
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "time": { "from": "now-6h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Ledger Chain Integrity",
+      "description": "1 = SHA-256 append-only chain intact; 0 = compromised.",
+      "gridPos": { "x": 0, "y": 0, "w": 4, "h": 4 },
+      "targets": [{ "expr": "bloomlite_ledger_chain_intact", "refId": "A" }],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "BROKEN", "color": "red" }, "1": { "text": "INTACT", "color": "green" } } }
+          ],
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "red", "value": 0 }, { "color": "green", "value": 1 }] }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Snapshot Age (s)",
+      "gridPos": { "x": 4, "y": 0, "w": 4, "h": 4 },
+      "targets": [{ "expr": "bloomlite_feed_age_seconds", "refId": "A" }],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": 0 }, { "color": "yellow", "value": 600 }, { "color": "red", "value": 1800 }] }
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Verified Quotes",
+      "gridPos": { "x": 8, "y": 0, "w": 4, "h": 4 },
+      "targets": [{ "expr": "bloomlite_quotes_verified", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "short" } }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Actionable Signals",
+      "gridPos": { "x": 12, "y": 0, "w": 4, "h": 4 },
+      "targets": [{ "expr": "bloomlite_signals_actionable", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "short" } }
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Withheld (Fail-Closed)",
+      "gridPos": { "x": 16, "y": 0, "w": 4, "h": 4 },
+      "targets": [{ "expr": "bloomlite_signals_withheld", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "short" } }
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Active WS Clients",
+      "gridPos": { "x": 20, "y": 0, "w": 4, "h": 4 },
+      "targets": [{ "expr": "bloomlite_ws_clients", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "short" } }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "API Request Rate (RED — Rate)",
+      "gridPos": { "x": 0, "y": 4, "w": 12, "h": 7 },
+      "targets": [
+        { "expr": "sum(rate(bloomlite_http_requests_total[5m])) by (route)", "legendFormat": "{{route}}", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps" } }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "API 5xx Error Rate % (RED — Errors)",
+      "gridPos": { "x": 12, "y": 4, "w": 12, "h": 7 },
+      "targets": [
+        { "expr": "(sum(rate(bloomlite_http_requests_total{status=\"5xx\"}[5m])) / clamp_min(sum(rate(bloomlite_http_requests_total[5m])), 0.001)) * 100", "legendFormat": "5xx %", "refId": "A" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": 0 }, { "color": "yellow", "value": 1 }, { "color": "red", "value": 5 }] }
+        }
+      }
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "API Latency P50 / P95 / P99 (RED — Duration)",
+      "gridPos": { "x": 0, "y": 11, "w": 16, "h": 7 },
+      "targets": [
+        { "expr": "histogram_quantile(0.50, sum(rate(bloomlite_http_request_duration_seconds_bucket[5m])) by (le))", "legendFormat": "p50", "refId": "A" },
+        { "expr": "histogram_quantile(0.95, sum(rate(bloomlite_http_request_duration_seconds_bucket[5m])) by (le))", "legendFormat": "p95", "refId": "B" },
+        { "expr": "histogram_quantile(0.99, sum(rate(bloomlite_http_request_duration_seconds_bucket[5m])) by (le))", "legendFormat": "p99", "refId": "C" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s" } }
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Hub Refresh Cycle Duration",
+      "gridPos": { "x": 16, "y": 11, "w": 8, "h": 7 },
+      "targets": [{ "expr": "bloomlite_refresh_last_duration_seconds", "legendFormat": "last refresh", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "s" } }
+    },
+    {
+      "id": 11,
+      "type": "table",
+      "title": "External Feed Circuit Breakers (0=CLOSED, 1=HALF_OPEN, 2=OPEN)",
+      "gridPos": { "x": 0, "y": 18, "w": 12, "h": 7 },
+      "targets": [{ "expr": "bloomlite_circuit_breaker_state", "format": "table", "instant": true, "refId": "A" }]
+    },
+    {
+      "id": 12,
+      "type": "bargauge",
+      "title": "Factor Distribution Drift — PSI (>0.25 Retrain Warning)",
+      "gridPos": { "x": 12, "y": 18, "w": 12, "h": 7 },
+      "targets": [{ "expr": "bloomlite_factor_psi", "legendFormat": "{{factor}}", "refId": "A" }],
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "max": 0.5,
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": 0 }, { "color": "yellow", "value": 0.1 }, { "color": "red", "value": 0.25 }] }
+        }
+      }
+    }
+  ]
+}

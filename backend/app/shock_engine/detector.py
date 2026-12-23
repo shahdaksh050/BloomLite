@@ -23,6 +23,7 @@ def detect_bellwether_shocks(
     *,
     intraday_series_map: dict[str, list[float]] | None = None,
     render_charts: bool = True,
+    empirical_ripple_map: dict[str, dict] | None = None,
 ) -> list[BellwetherShock]:
     """
     Detect abnormal surges/drops in renowned US, India & Global bellwether stocks
@@ -71,22 +72,32 @@ def detect_bellwether_shocks(
 
         meta = ASSET_MAP.get(q.symbol)
         domino_peers = list(meta.domino_peers) if meta else []
+        emp_peer_map = ((empirical_ripple_map or {}).get(q.symbol) or {}).get("peer_ripples") or {}
         domino_impacts = []
         for peer in domino_peers[:5]:
             pmeta = ASSET_MAP.get(peer)
             pname = pmeta.name if pmeta else peer
-            # Reverse ripple: crude surge hurts airlines/paints; peer move echoes positively
-            sign = 1.0
-            if q.symbol in ("BZ=F", "CL=F") and peer in ("INDIGO.NS", "ASIANPAINT.NS", "DAL", "BPCL.NS") or q.symbol in ("^VIX", "^INDIAVIX") or q.symbol == "INR=X" and peer in ("INDIGO.NS", "BPCL.NS"):
-                sign = -1.0
-            est_ripple = round(move * 0.35 * sign, 2)
+            if peer in emp_peer_map:
+                ripple_beta = float(emp_peer_map[peer])
+                est_ripple = round(move * ripple_beta, 2)
+                is_inverse = ripple_beta < 0
+                beta_source = "EMPIRICAL_SHRUNK_OLS"
+            else:
+                # Reverse ripple prior: crude surge hurts airlines/paints; peer move echoes positively
+                sign = 1.0
+                if q.symbol in ("BZ=F", "CL=F") and peer in ("INDIGO.NS", "ASIANPAINT.NS", "DAL", "BPCL.NS") or q.symbol in ("^VIX", "^INDIAVIX") or q.symbol == "INR=X" and peer in ("INDIGO.NS", "BPCL.NS"):
+                    sign = -1.0
+                est_ripple = round(move * 0.35 * sign, 2)
+                is_inverse = sign < 0
+                beta_source = "STRUCTURAL_PRIOR"
             domino_impacts.append(
                 {
                     "symbol": peer,
                     "name": pname,
                     "market": pmeta.market if pmeta else "GLOBAL",
                     "estimated_ripple_pct": est_ripple,
-                    "relation": "INVERSE_COST_SHOCK" if sign < 0 else "SECTOR_BELLWETHER_ECHO",
+                    "relation": "INVERSE_COST_SHOCK" if is_inverse else "SECTOR_BELLWETHER_ECHO",
+                    "beta_source": beta_source,
                 }
             )
 

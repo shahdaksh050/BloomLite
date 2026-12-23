@@ -10,12 +10,16 @@ from __future__ import annotations
 
 import json
 import math
+from bisect import bisect_right
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time
+from typing import Any
 
 import numpy as np
+import pandas as pd
 from sqlalchemy import desc, func, select
 
+from app.core.sessions import ET, IST
 from app.db.models import (
     PredictionLedgerRow,
     PredictionOutcomeRow,
@@ -25,6 +29,8 @@ from app.db.models import (
     get_session,
     serialize_writes,
 )
+from app.impact_engine.empirical_betas import estimate_shrunk_beta
+from app.learning_loop.quant_validation import compute_deflated_sharpe_ratio, run_asaci_update_sequence
 from app.schemas.truth import (
     CalibrationReport,
     DataStatus,
@@ -33,9 +39,10 @@ from app.schemas.truth import (
     SourceTrustRow,
     TradeSignal,
 )
+from app.signal_engine.recommender import ROUND_TRIP_COST_BPS
 
 GENESIS_HASH = "0" * 64
-HORIZON_SECONDS = {"1h": 3600, "1d": 86400, "5d": 5 * 86400, "30d": 30 * 86400}
+HORIZON_SECONDS = {"1h": 3600, "1d": 86400, "5d": 5 * 86400, "21d": 21 * 86400, "30d": 30 * 86400}
 
 
 def _utc(ts: datetime) -> datetime:
@@ -130,7 +137,8 @@ def append_prediction(
         return row
 
 
-def log_signal_to_ledger(sig: TradeSignal, *, shadow_scale: float | None = None) -> None:
+def log_signal_to_ledger(sig: TradeSignal, *, shadow_scale: float | None = None,
+                         entry_beta: float | None = None, session_clock: bool = False) -> None:
     if (sig.action.value == "INSUFFICIENT_DATA" or sig.data_status != DataStatus.VERIFIED
             or sig.freshness_label in (FreshnessLabel.UNKNOWN, FreshnessLabel.SYNTHETIC_FIXTURE)):
         return
@@ -150,9 +158,14 @@ def log_signal_to_ledger(sig: TradeSignal, *, shadow_scale: float | None = None)
         signal_action=sig.action.value,
         conviction=sig.conviction,
         features={
+            "session_clock": session_clock and sig.market in ("US", "IN") and sig.horizon.endswith("d"),
+            "entry_beta": entry_beta,
+            "roundtrip_bps": sig.cost_round_trip_bps,
+            "orthogonalization": "symmetric_lowdin",
             "regime": sig.regime,
             "freshness": sig.freshness_label.value,
             "evidence_events": sig.evidence_event_ids,
+            "invalidation_price": sig.invalidation_price,
             "shadow_scale": shadow_scale,
             "shadow_band": [
                 round(p50 - (p50 - p10) * shadow_scale, 4),
@@ -161,6 +174,14 @@ def log_signal_to_ledger(sig: TradeSignal, *, shadow_scale: float | None = None)
         },
         as_of_utc=sig.created_at_utc,
     )
+
+
+def get_ledger_counts_fast() -> tuple[int, int]:
+    """Return (resolved_count, pending_count) via cheap SQL COUNT(*) without walking the hash chain."""
+    with get_session() as db:
+        total = int(db.scalar(select(func.count()).select_from(PredictionLedgerRow)) or 0)
+        resolved = int(db.scalar(select(func.count()).select_from(PredictionOutcomeRow)) or 0)
+    return resolved, max(0, total - resolved)
 
 
 def verify_ledger_chain_integrity() -> bool:
@@ -209,6 +230,7 @@ def record_outcome(
     benchmark_return_pct: float = 0.0,
     beta: float = 1.0,
     observed_at: datetime | None = None,
+    session_closes: list[datetime] | None = None,
 ) -> PredictionOutcomeRow | None:
     """Evaluate a logged prediction once its horizon closes."""
     with get_session() as db:
@@ -222,9 +244,16 @@ def record_outcome(
 
         now = datetime.now(UTC)
         observed = _utc(observed_at or now)
+        snapshot = json.loads(pred.feature_snapshot_json)
         if (pred.horizon not in HORIZON_SECONDS or observed > now
-                or (observed - _utc(pred.as_of_utc)).total_seconds() < HORIZON_SECONDS[pred.horizon]
-                or not math.isfinite(realized_price) or realized_price <= 0):
+                or not all(math.isfinite(v) for v in (realized_price, beta, benchmark_return_pct))
+                or realized_price <= 0):
+            return None
+        if snapshot.get("session_clock") or session_closes is not None:
+            window = _session_window(pred, session_closes or [])
+            if not window or observed != window[1]:
+                return None
+        elif (observed - _utc(pred.as_of_utc)).total_seconds() < HORIZON_SECONDS[pred.horizon]:
             return None
         ret_pct = (realized_price - pred.reference_price) / max(pred.reference_price, 1e-4) * 100.0
         abnormal = ret_pct - beta * benchmark_return_pct
@@ -245,6 +274,9 @@ def record_outcome(
             pnl = -ret_pct
         else:
             pnl = 0.0
+        if pred.signal_action in ("STRONG_BULLISH", "BULLISH", "STRONG_BEARISH", "BEARISH"):
+            fee = snapshot.get("roundtrip_bps")
+            pnl -= (fee if fee is not None else ROUND_TRIP_COST_BPS.get(pred.market, 15.0)) / 100
 
         out = PredictionOutcomeRow(
             prediction_id=prediction_id,
@@ -264,8 +296,53 @@ def record_outcome(
         return out
 
 
+def _horizon_bench_return_pct(series: Any, start_dt: datetime, end_dt: datetime) -> float | None:
+    """Return % change of benchmark close series between the last bar <= start_dt and <= end_dt."""
+    if series is None or getattr(series, "empty", True):
+        return None
+    try:
+        idx = series.index
+        s_day = start_dt.date()
+        e_day = end_dt.date()
+        dates = [d.date() if hasattr(d, "date") else d for d in idx]
+        start_vals = [float(series.iloc[i]) for i, d in enumerate(dates) if d <= s_day]
+        end_vals = [float(series.iloc[i]) for i, d in enumerate(dates) if d <= e_day]
+        if not start_vals or not end_vals or start_vals[-1] <= 0 or not math.isfinite(end_vals[-1]):
+            return None
+        return ((end_vals[-1] - start_vals[-1]) / start_vals[-1]) * 100.0
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return None
+
+
+def _session_window(pred: PredictionLedgerRow, closes: list[datetime]) -> tuple[datetime, datetime] | None:
+    """Use actual benchmark sessions, excluding weekends, holidays and still-forming bars."""
+    issued = _utc(pred.as_of_utc)
+    start = bisect_right(closes, issued) - 1
+    if start < 0 or not pred.horizon.endswith("d"):
+        return None
+    end = start + int(pred.horizon[:-1])
+    return (closes[start], closes[end]) if end < len(closes) else None
+
+
+def _dated_bars(series: Any, market: str, ref: datetime) -> dict[datetime, float]:
+    close = time(15, 30, tzinfo=IST) if market == "IN" else time(16, tzinfo=ET)
+    bars = {}
+    for day, price in series.items():
+        stamp = datetime.combine(day, close).astimezone(UTC)
+        if stamp <= ref and math.isfinite(price) and price > 0:
+            bars[stamp] = float(price)
+    return bars
+
+
 def evaluate_due_predictions(
-    live_prices: dict[str, float], *, now: datetime | None = None, observed_at: dict[str, datetime] | None = None
+    live_prices: dict[str, float],
+    *,
+    now: datetime | None = None,
+    observed_at: dict[str, datetime] | None = None,
+    benchmark_returns: dict[str, float] | None = None,
+    benchmark_series: dict[str, Any] | None = None,
+    price_series: dict[str, Any] | None = None,
+    betas: dict[str, float] | None = None,
 ) -> int:
     """Score only verified observations at or after the horizon and available as of now."""
     ref = _utc(now or datetime.now(UTC))
@@ -276,14 +353,68 @@ def evaluate_due_predictions(
             ~PredictionLedgerRow.prediction_id.in_(select(PredictionOutcomeRow.prediction_id)),
         )
         preds = list(db.scalars(unresolved))
+    benchmarks = {m: _dated_bars(s, m, ref) for m, s in (benchmark_series or {}).items() if s is not None}
+    calendars = {m: sorted(bars) for m, bars in benchmarks.items()}
+    histories = {}
+    legacy_betas = {}
     for pred in preds:
         stamp = observed_at.get(pred.symbol) if observed_at is not None else ref
         if stamp is None or _utc(stamp) > ref or pred.horizon not in HORIZON_SECONDS:
             continue
-        if (_utc(stamp) - _utc(pred.as_of_utc)).total_seconds() < HORIZON_SECONDS[pred.horizon]:
+        snapshot = json.loads(pred.feature_snapshot_json)
+        beta = snapshot.get("entry_beta")
+        if beta is None:
+            beta = float((betas or {}).get(pred.symbol, 1.0))
+        price = live_prices[pred.symbol]
+        sessions = None
+        bench_ret: float | None = None
+        if snapshot.get("session_clock") or (
+            benchmark_series is not None and pred.market in ("US", "IN") and pred.horizon.endswith("d")
+        ):
+            sessions = calendars.get(pred.market, [])
+            window = _session_window(pred, sessions)
+            if not window or window[1] > _utc(stamp):
+                continue
+            start, end = window
+            if price_series is not None:
+                if pred.symbol not in price_series:
+                    continue
+                if pred.symbol not in histories:
+                    histories[pred.symbol] = _dated_bars(price_series[pred.symbol], pred.market, ref)
+                if end not in histories[pred.symbol]:
+                    continue
+                price = histories[pred.symbol][end]
+                # Earlier ledger versions did not save the issue-time beta.
+                # Reconstruct it once per symbol and anchor using only pre-forecast returns.
+                if snapshot.get("entry_beta") is None:
+                    key = (pred.symbol, pred.market, start)
+                    if key not in legacy_betas:
+                        dates = sessions[:bisect_right(sessions, start)][-127:]
+                        asset = pd.Series(histories[pred.symbol]).reindex(dates)
+                        index = pd.Series(benchmarks[pred.market]).reindex(dates)
+                        legacy_betas[key] = estimate_shrunk_beta(
+                            asset.pct_change(fill_method=None), index.pct_change(fill_method=None),
+                            prior_beta=1.0,
+                        )[0]
+                    beta = legacy_betas[key]
+            elif end != _utc(stamp):
+                continue
+            stamp = end
+            bench = benchmarks[pred.market]
+            bench_ret = (bench[end] / bench[start] - 1) * 100
+        elif (_utc(stamp) - _utc(pred.as_of_utc)).total_seconds() < HORIZON_SECONDS[pred.horizon]:
             continue
+        elif benchmark_series and pred.market in benchmark_series:
+            bench_ret = _horizon_bench_return_pct(benchmark_series[pred.market], _utc(pred.as_of_utc), _utc(stamp))
+        if bench_ret is None:
+            bench_ret = float((benchmark_returns or {}).get(pred.symbol, (benchmark_returns or {}).get(pred.market, 0.0)))
         outcome = record_outcome(
-            prediction_id=pred.prediction_id, realized_price=live_prices[pred.symbol], observed_at=stamp
+            prediction_id=pred.prediction_id,
+            realized_price=price,
+            session_closes=sessions,
+            benchmark_return_pct=bench_ret,
+            beta=beta,
+            observed_at=stamp,
         )
         if outcome:
             scored += 1
@@ -462,7 +593,7 @@ def calibration_state() -> CalibrationState:
     return CalibrationState(gate["status"], scale, count, gate["p_value"], coverage)
 
 
-def get_calibration_report() -> CalibrationReport:
+def get_calibration_report(benchmark_series: dict[str, Any] | None = None) -> CalibrationReport:
     """Build live self-learning scorecard from the append-only ledger & source trust table."""
     with get_session() as db:
         total_count = db.scalar(select(func.count()).select_from(PredictionLedgerRow))
@@ -509,6 +640,15 @@ def get_calibration_report() -> CalibrationReport:
         for r in trust_rows
     ]
 
+    calendars = {m: sorted(_dated_bars(s, m, datetime.now(UTC))) for m, s in (benchmark_series or {}).items()}
+
+    def sessions_remaining(p):
+        closes = calendars.get(p.market)
+        if not closes or not p.horizon.endswith("d"):
+            return None
+        start = bisect_right(closes, _utc(p.as_of_utc))
+        return max(0, int(p.horizon[:-1]) - (len(closes) - start)) if start else None
+
     recent = [
         {
             "prediction_id": p.prediction_id,
@@ -524,16 +664,37 @@ def get_calibration_report() -> CalibrationReport:
             "row_hash_short": p.row_hash[:12],
             "as_of_utc": p.as_of_utc.isoformat(),
             "resolved": p.prediction_id in outcome_map,
+            "sessions_remaining": sessions_remaining(p) if p.prediction_id not in outcome_map else 0,
             "realized_return_pct": outcome_map[p.prediction_id].realized_return_pct if p.prediction_id in outcome_map else None,
         }
         for p in total_preds[:12]
     ]
 
     state = calibration_state()
+    ordered_pairs = []
+    with get_session() as db:
+        rows_pair = db.execute(
+            select(PredictionLedgerRow, PredictionOutcomeRow)
+            .join(PredictionOutcomeRow, PredictionOutcomeRow.prediction_id == PredictionLedgerRow.prediction_id)
+            .order_by(PredictionOutcomeRow.id.asc())
+        ).all()
+        ordered_pairs = [(p, o) for p, o in rows_pair]
+    asaci = run_asaci_update_sequence(
+        [o.realized_return_pct for _, o in ordered_pairs],
+        [p.p10_pct for p, _ in ordered_pairs],
+        [p.p90_pct for p, _ in ordered_pairs],
+    )
+    sig_rets = [o.signal_pnl_pct for p, o in ordered_pairs if p.prediction_id in directional_ids]
+    dsr_prob = compute_deflated_sharpe_ratio(sig_rets, n_trials=2) if len(sig_rets) >= 10 else None
+    meta_status = "READY" if len(ordered_pairs) >= 100 else "COLLECTING_DATA"
+
     return CalibrationReport(
         champion_version="champion-v1.1" if state.promoted else "champion-v1.0",
         challenger_version="challenger-v1.1-shadow",
         resolved_predictions=resolved,
+        directional_samples=len(sig_rets),
+        asaci_miss_lo=asaci.lo_miss_rate if asaci.samples else None,
+        asaci_miss_hi=asaci.hi_miss_rate if asaci.samples else None,
         pending_predictions=pending,
         directional_accuracy_pct=round(dir_acc, 1),
         brier_score=round(brier, 4),
@@ -545,6 +706,11 @@ def get_calibration_report() -> CalibrationReport:
         challenger_pairs=state.pairs,
         challenger_p_value=state.p_value,
         challenger_coverage=state.coverage,
+        asaci_alpha_lo=asaci.alpha_lo,
+        asaci_alpha_hi=asaci.alpha_hi,
+        asaci_status=asaci.status,
+        deflated_sharpe_prob=dsr_prob,
+        meta_labeling_status=meta_status,
         last_evaluated_utc=last_eval,
         source_trust=st_list,
         recent_ledger_entries=recent,

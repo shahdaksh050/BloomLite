@@ -47,7 +47,7 @@ class SignalAction(str, Enum):
 
 
 MarketCode = Literal["IN", "US", "GLOBAL"]
-HorizonCode = Literal["1h", "1d", "5d", "30d"]
+HorizonCode = Literal["1h", "1d", "5d", "21d", "30d"]
 RegimeCode = Literal["CALM", "ELEVATED", "CRISIS"]
 SeverityCode = Literal["CRITICAL", "HIGH", "MEDIUM", "LOW"]
 
@@ -172,6 +172,18 @@ class TradeSignal(BaseModel):
     key_drivers: list[str] = Field(default_factory=list)
     key_risks: list[str] = Field(default_factory=list)
     evidence_event_ids: list[str] = Field(default_factory=list)
+    # Phase 3 institutional sizing, barriers & XVARY thesis fields (optional, backward-compatible)
+    suggested_position_pct: float | None = None
+    kelly_fraction_raw: float | None = None
+    cost_round_trip_bps: float | None = None
+    vertical_barrier_days: int | None = None
+    alpha_zscore: float | None = None
+    triangulation_score: float | None = None
+    active_vectors: int | None = None
+    xvary_pillars: dict[str, int] | None = None
+    variant_perception: str | None = None
+    adversarial_case: str | None = None
+    kill_criteria: list[str] = Field(default_factory=list)
     freshness_label: FreshnessLabel = FreshnessLabel.UNKNOWN
     data_status: DataStatus = DataStatus.VERIFIED
     regime: RegimeCode = "CALM"
@@ -265,6 +277,10 @@ class OptionStrike(BaseModel):
     put_gamma: float
     call_theta: float
     call_vega: float
+    call_vanna: float = 0.0
+    put_vanna: float = 0.0
+    call_charm: float = 0.0
+    put_charm: float = 0.0
     call_gex: float
     put_gex: float
     net_gex: float
@@ -285,6 +301,11 @@ class OptionsSummary(BaseModel):
     put_wall: float
     pcr_oi: float
     net_gex_total: float
+    net_vanna_total: float = 0.0
+    net_charm_total: float = 0.0
+    skew_25d_pct: float | None = None
+    vrp_pct: float | None = None
+    vanna_regime: Literal["SUPPORTIVE_VANNA", "PRESSURE_VANNA", "NEUTRAL"] = "NEUTRAL"
     dealer_regime: Literal["POSITIVE_GAMMA_PINNING", "NEGATIVE_GAMMA_AMPLIFYING"]
     futures_fair_value: float
     futures_basis_pct: float
@@ -333,6 +354,14 @@ class CalibrationReport(BaseModel):
     challenger_p_value: float | None = None
     challenger_coverage: float | None = None
     challenger_status: Literal["COLLECTING_DATA", "SHADOW_TESTING", "PROMOTED", "REJECTED_OVERFIT"]
+    directional_samples: int = 0
+    asaci_miss_lo: float | None = None
+    asaci_miss_hi: float | None = None
+    asaci_alpha_lo: float = 0.10
+    asaci_alpha_hi: float = 0.10
+    asaci_status: str = "COLLECTING_DATA"
+    deflated_sharpe_prob: float | None = None
+    meta_labeling_status: str = "COLLECTING_DATA"
     last_evaluated_utc: datetime | None = None
     source_trust: list[SourceTrustRow] = Field(default_factory=list)
     recent_ledger_entries: list[dict] = Field(default_factory=list)

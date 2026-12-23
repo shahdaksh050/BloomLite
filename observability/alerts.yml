@@ -1,0 +1,57 @@
+groups:
+  - name: bloomlite_terminal_alerts
+    interval: 30s
+    rules:
+      - alert: BloomLiteHighErrorRate
+        expr: |
+          (sum(rate(bloomlite_http_requests_total{status="5xx"}[5m]))
+           / clamp_min(sum(rate(bloomlite_http_requests_total[5m])), 0.001)) * 100 > 5
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "BloomLite API 5xx error rate above 5%"
+
+      - alert: BloomLiteHighLatencyP95
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum(rate(bloomlite_http_request_duration_seconds_bucket[5m])) by (le, route)
+          ) > 2.0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "BloomLite API P95 latency exceeds 2s on {{ $labels.route }}"
+
+      - alert: BloomLiteFeedStale
+        expr: bloomlite_feed_age_seconds > 1800
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "BloomLite snapshot refresh age exceeds 30 minutes"
+
+      - alert: BloomLiteCircuitBreakerOpen
+        expr: bloomlite_circuit_breaker_state == 2
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "External feed circuit breaker OPEN: {{ $labels.breaker }}"
+
+      - alert: BloomLiteLedgerChainBroken
+        expr: bloomlite_ledger_chain_intact == 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Immutable prediction ledger hash chain integrity check FAILED"
+
+      - alert: BloomLiteFactorDriftHigh
+        expr: bloomlite_factor_psi > 0.25
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Significant factor drift detected (PSI > 0.25) on {{ $labels.factor }}"

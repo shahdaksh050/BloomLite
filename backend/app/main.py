@@ -5,28 +5,58 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
+import statistics
 import uuid
 from contextlib import asynccontextmanager, suppress
+from datetime import date, datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from app.adapters.india_feeds import fetch_india_option_chain, map_bloomlite_to_nse_symbol
+from app.adapters.india_feeds import fetch_india_option_chain, map_bloomlite_to_nse_symbol, nifty_expiries
 from app.adapters.option_chains import fetch_live_option_chain
 from app.adapters.realtime_ws import tick_hub
 from app.alerts.dispatcher import get_recent_alert_logs, send_discord_alert, send_email_alert
 from app.core.bus import bus
 from app.core.config import get_settings
-from app.core.sessions import get_market_sessions
-from app.db.models import SavedScreenRow, WatchlistRow, get_session, init_db, serialize_writes
+from app.core.rate_limit import rate_limits
+from app.core.reliability import quote_status
+from app.core.sessions import ET, IST, get_market_sessions
+from app.core.telemetry import telemetry
+from app.db.models import (
+    PredictionLedgerRow,
+    PredictionOutcomeRow,
+    SavedScreenRow,
+    WatchlistRow,
+    get_session,
+    init_db,
+    serialize_writes,
+)
 from app.derivatives.options_engine import build_options_summary
+from app.derivatives.research import TENORS, Payoff, payoff, skew_rank, treasury_rate
 from app.impact_engine.knowledge_graph import ASSET_MAP, CHOKEPOINTS, GLOBAL_SECTORS
+from app.impact_engine.priced_in import compute_priced_in_analysis
+from app.impact_engine.replay import archive, replay
+from app.learning_loop.diagnostics import compute_calibration_diagnostics, compute_factor_diagnostics
 from app.learning_loop.engine import get_calibration_report
+from app.learning_loop.forensics import compute_forensics_report
+from app.portfolio.engine import (
+    close_paper_position,
+    get_portfolio_summary,
+    open_paper_position,
+    preview_position_size,
+)
+from app.portfolio.engine import update_settings as update_portfolio_settings
+from app.portfolio.xray import compute_portfolio_xray, preview_xray_impact
+from app.screener.bulk_scanner import get_latest_scan_snapshot, run_bulk_scan
+from app.screener.catalysts import catalyst_calendar, hedge_pairs
 from app.screener.engine import (
     FIELD_GLOSSARY,
     SCREENER_PRESETS,
@@ -34,6 +64,8 @@ from app.screener.engine import (
     export_screener_csv,
     filter_and_sort_screener,
 )
+from app.screener.internals import compute_market_internals
+from app.screener.universe_loader import get_scanner_universe
 from app.services.hub import hub
 from app.shock_engine.chart_snap import render_shock_chart
 
@@ -85,12 +117,345 @@ app.add_middleware(
 
 @app.middleware("http")
 async def api_guard(request: Request, call_next):
+    import time as _time
+
     origin = request.headers.get("origin")
     if request.method in {"POST", "PUT", "PATCH", "DELETE"} and origin and origin not in settings.cors_origin_list:
         return JSONResponse({"detail": "Origin is not allowed"}, status_code=403)
     if request.method == "GET" and request.url.path.startswith("/api/"):
         hub.expire_snapshot()
-    return await call_next(request)
+    t0 = _time.perf_counter()
+    response = await call_next(request)
+    if request.url.path.startswith("/api/") or request.url.path == "/metrics":
+        telemetry.record_request(request.method, request.url.path, response.status_code, _time.perf_counter() - t0)
+    return response
+
+
+@app.get("/metrics")
+def prometheus_metrics() -> Response:
+    body = telemetry.render_prometheus(runtime_gauges=hub.get_runtime_gauges())
+    return Response(content=body, media_type="text/plain; version=0.0.4; charset=utf-8")
+
+
+@app.get("/api/observability")
+def observability_snapshot() -> dict:
+    return telemetry.snapshot_json(runtime_gauges=hub.get_runtime_gauges())
+
+
+@app.get("/api/diagnostics")
+def quant_diagnostics() -> dict:
+    factor_diag = hub.factor_diagnostics or compute_factor_diagnostics(hub.get_screener_rows())
+    with get_session() as db:
+        rows_pair = db.query(PredictionLedgerRow, PredictionOutcomeRow).join(
+            PredictionOutcomeRow, PredictionOutcomeRow.prediction_id == PredictionLedgerRow.prediction_id
+        ).all()
+    prob_up = [float(p.prob_up) for p, _ in rows_pair]
+    realized_up = [1 if o.realized_return_pct > 0 else 0 for _, o in rows_pair]
+    cal_diag = compute_calibration_diagnostics(prob_up, realized_up)
+    ic_decay = (hub.challenger_21d or {}).get("ic_decay_profile") if hub.challenger_21d else None
+    return {
+        "factors": factor_diag,
+        "calibration": cal_diag,
+        "ic_decay_profile": ic_decay,
+    }
+
+
+@app.get("/api/scanner/status")
+def scanner_status(market: str = Query("ALL"), limit: int = Query(120, ge=1, le=500)) -> dict:
+    cfg = get_settings()
+    uni = get_scanner_universe(cfg.scanner_tier)
+    snap = get_latest_scan_snapshot(market=market, limit=limit)
+    return {"tier": cfg.scanner_tier, "universe_size": len(uni), **snap}
+
+
+@app.post("/api/scanner/run")
+async def scanner_run(tier: str | None = Query(None)) -> dict:
+    return await asyncio.to_thread(run_bulk_scan, tier=tier)
+
+
+class PortfolioSettingsIn(BaseModel):
+    base_currency: Literal["INR", "USD"] | None = None
+    starting_capital_inr: float | None = None
+    starting_capital_usd: float | None = None
+    max_risk_per_trade_pct: float | None = None
+    max_portfolio_heat_pct: float | None = None
+    max_sector_weight_pct: float | None = None
+    max_single_position_pct: float | None = None
+
+
+class SizePreviewIn(BaseModel):
+    symbol: str
+    market: Literal["US", "IN"] = "US"
+    sector: str = "OTHER"
+    side: Literal["LONG", "SHORT"] = "LONG"
+    entry_price: float
+    stop_price: float
+    target_price: float | None = None
+
+
+class ThesisIn(BaseModel):
+    premise: str = Field("", max_length=500)
+    failure_case: str = Field("", max_length=500)
+    risk_checked: bool = False
+    catalysts_checked: bool = False
+
+
+class OpenPositionIn(BaseModel):
+    thesis: ThesisIn | None = None
+    symbol: str
+    company_name: str = ""
+    market: Literal["US", "IN"] = "US"
+    sector: str = "OTHER"
+    side: Literal["LONG", "SHORT"] = "LONG"
+    qty: float
+    entry_price: float
+    stop_price: float
+    target_price: float | None = None
+    signal_id: str | None = None
+    notes: str = ""
+
+
+class ClosePositionIn(BaseModel):
+    exit_price: float
+
+
+@app.get("/api/portfolio")
+def portfolio_get() -> dict:
+    prices = {q.symbol: q.price for q in hub.quotes}
+    # Fall back to latest bulk-scan close prices for expanded scanner stocks outside CORE 49
+    for r in get_latest_scan_snapshot(limit=500).get("rows", []):
+        if r.get("symbol") and r["symbol"] not in prices and isinstance(r.get("price"), (int, float)):
+            prices[r["symbol"]] = float(r["price"])
+    fx = prices.get("INR=X")
+    return get_portfolio_summary(
+        prices,
+        earnings_map=hub.earnings_map,
+        usd_inr_rate=fx,
+        nifty_price=prices.get("^NSEI"),
+        spy_price=prices.get("SPY"),
+    )
+
+
+@app.put("/api/portfolio/settings")
+def portfolio_update_settings(payload: PortfolioSettingsIn) -> dict:
+    return update_portfolio_settings(payload.model_dump(exclude_none=True))
+
+
+@app.post("/api/portfolio/size-preview")
+def portfolio_size_preview(payload: SizePreviewIn) -> dict:
+    earn = hub.earnings_map.get(payload.symbol.upper()) or {}
+    try:
+        return preview_position_size(
+            symbol=payload.symbol.upper(),
+            market=payload.market,
+            sector=payload.sector,
+            side=payload.side,
+            entry_price=payload.entry_price,
+            stop_price=payload.stop_price,
+            target_price=payload.target_price,
+            days_to_next_earnings=earn.get("days_to_next_earnings"),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/portfolio/positions")
+def portfolio_open_position(payload: OpenPositionIn) -> dict:
+    try:
+        return open_paper_position(**payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/portfolio/positions/{position_id}/close")
+def portfolio_close_position(position_id: str, payload: ClosePositionIn) -> dict:
+    try:
+        return close_paper_position(position_id, payload.exit_price)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/portfolio/xray")
+def portfolio_xray() -> dict:
+    prices = {q.symbol: q.price for q in hub.quotes}
+    fx = float(prices.get("INR=X") or 85.0)
+    port = get_portfolio_summary(
+        prices,
+        earnings_map=hub.earnings_map,
+        usd_inr_rate=fx,
+        nifty_price=prices.get("^NSEI"),
+        spy_price=prices.get("SPY"),
+    )
+    return compute_portfolio_xray(
+        port["open_positions"],
+        hub.ohlcv_map,
+        hub.empirical_betas,
+        usd_inr_rate=fx,
+    )
+
+
+@app.post("/api/portfolio/xray-preview")
+def portfolio_xray_preview(payload: OpenPositionIn) -> dict:
+    prices = {q.symbol: q.price for q in hub.quotes}
+    fx = float(prices.get("INR=X") or 85.0)
+    port = get_portfolio_summary(
+        prices,
+        earnings_map=hub.earnings_map,
+        usd_inr_rate=fx,
+        nifty_price=prices.get("^NSEI"),
+        spy_price=prices.get("SPY"),
+    )
+    cand = {
+        "symbol": payload.symbol.upper(),
+        "market": payload.market,
+        "sector": payload.sector,
+        "side": payload.side,
+        "qty": payload.qty,
+        "last_price": payload.entry_price,
+        "avg_entry": payload.entry_price,
+    }
+    return preview_xray_impact(
+        port["open_positions"],
+        cand,
+        hub.ohlcv_map,
+        hub.empirical_betas,
+        usd_inr_rate=fx,
+    )
+
+
+@app.get("/api/internals")
+def market_internals() -> dict:
+    crisis_p = float(hub.regime_posteriors.probs.get("CRISIS", 0.0))
+    return compute_market_internals(
+        hub.ohlcv_map,
+        ASSET_MAP,
+        regime=hub.regime,
+        crisis_prob=crisis_p,
+    )
+
+
+@app.get("/api/replay")
+def crisis_replay(target: Literal["SPY", "^NSEI"] = "SPY", as_of: date | None = None) -> dict:
+    cutoff = datetime.now(ET).date() - timedelta(days=1)
+    return replay(archive(), target, min(as_of or cutoff, cutoff))
+
+
+@app.get("/api/catalysts")
+async def catalysts(days: int = Query(60, ge=1, le=366)) -> dict:
+    return catalyst_calendar(hub.earnings_map, datetime.now(IST).date(), days, await nifty_expiries())
+
+
+@app.get("/api/stock/{symbol}/hedges")
+def hedges(symbol: str) -> dict:
+    q = hub.quote_map.get(symbol)
+    if not q:
+        raise HTTPException(404, "Unknown symbol")
+    benchmark = "^NSEI" if q.market == "IN" else "SPY"
+    frames = {s: frame for s, frame in hub.ohlcv_map.items()
+              if s in hub.quote_map and hub.quote_map[s].market == q.market
+              and quote_status(hub.quote_map[s]) == "VERIFIED"
+              and (s == benchmark or hub.quote_map[s].sector != "VOLATILITY") and "Close" in frame}
+    rows = hedge_pairs(symbol, frames, benchmark)
+    return {"benchmark": benchmark, "rows": rows,
+            "status": "EOD" if rows else "INSUFFICIENT_DATA", "spot_status": quote_status(q).value}
+
+
+@app.get("/api/forensics")
+def post_trade_forensics() -> dict:
+    return compute_forensics_report(hub.ohlcv_map)
+
+
+@app.get("/api/stock/{symbol}/priced-in")
+async def stock_priced_in(symbol: str) -> dict:
+    sym = symbol.upper()
+    ohlcv = hub.ohlcv_map.get(sym)
+    earn = hub.earnings_map.get(sym)
+    implied_move: float | None = None
+    # Derive 1-sigma straddle-proxy implied move only when live options quote & spot exist
+    q = hub.quote_map.get(sym)
+    if q is not None and q.price > 0:
+        try:
+            opt = (
+                await fetch_india_option_chain(sym, q.price)
+                if sym.endswith(".NS") or sym in ("^NSEI", "^NSEBANK")
+                else await asyncio.to_thread(fetch_live_option_chain, sym, q.price)
+            )
+            if opt and isinstance(opt.get("atm_iv_pct"), (int, float)) and opt["atm_iv_pct"] > 0:
+                dte = max(1, int(opt.get("days_to_expiry") or 14))
+                # Standard lognormal ATM straddle approximation: ~0.8 * IV * sqrt(T)
+                implied_move = 0.8 * float(opt["atm_iv_pct"]) * math.sqrt(dte / 365.0)
+        except (KeyError, TypeError, ValueError):
+            implied_move = None
+    return compute_priced_in_analysis(sym, ohlcv, earnings_info=earn, implied_move_pct=implied_move)
+
+
+@app.get("/api/playbook")
+def todays_playbook() -> dict:
+    """Plain-English daily briefing combining verified signals, bulk-scan leaders & open-position alerts."""
+    cfg = get_settings()
+    prices = {q.symbol: q.price for q in hub.quotes}
+    snap = get_latest_scan_snapshot(limit=200)
+    for r in snap.get("rows", []):
+        if r.get("symbol") and r["symbol"] not in prices and isinstance(r.get("price"), (int, float)):
+            prices[r["symbol"]] = float(r["price"])
+    port = get_portfolio_summary(
+        prices,
+        earnings_map=hub.earnings_map,
+        usd_inr_rate=prices.get("INR=X"),
+        nifty_price=prices.get("^NSEI"),
+        spy_price=prices.get("SPY"),
+    )
+    ideas: list[dict] = []
+    for sig in hub.signals:
+        if sig.action.value == "INSUFFICIENT_DATA" or sig.data_status.value != "VERIFIED":
+            continue
+        earn = hub.earnings_map.get(sig.symbol) or {}
+        ideas.append(
+            {
+                "symbol": sig.symbol,
+                "company_name": sig.company_name,
+                "market": sig.market,
+                "sector": sig.sector,
+                "action": sig.action.value,
+                "conviction": sig.conviction,
+                "price": sig.reference_price,
+                "stop_price": sig.invalidation_price,
+                "target_pct_hi": sig.expected_range_pct[1],
+                "why": sig.key_drivers[0] if sig.key_drivers else "Verified factor & regime screen",
+                "main_risk": sig.key_risks[0] if sig.key_risks else "Broad market volatility",
+                "days_to_next_earnings": earn.get("days_to_next_earnings"),
+                "signal_id": sig.signal_id,
+            }
+        )
+        if len(ideas) >= 5:
+            break
+    return {
+        "regime": hub.regime,
+        "regime_damp": hub.regime_posteriors.regime_damp,
+        "vol_target_pct": hub.regime_posteriors.vol_target_pct,
+        "weather": (
+            "Defensive — keep sizes smaller and stick to high-conviction setups."
+            if hub.regime == "CRISIS"
+            else "Cautious — use normal-to-reduced sizing and respect stops."
+            if hub.regime == "ELEVATED"
+            else "Constructive — standard 1% risk-per-trade sizing applies."
+        ),
+        "ideas": ideas,
+        "top_scanned": snap.get("rows", [])[:6],
+        "scan_as_of_date": snap.get("as_of_date"),
+        "scanned_count": snap.get("count", 0),
+        "position_alerts": port["alerts"],
+        "alert_health": {
+            "discord": "CONFIGURED" if cfg.has_discord else "DRY_RUN",
+            "smtp": "CONFIGURED" if cfg.has_smtp else "DRY_RUN",
+            "gemini": "CONFIGURED" if cfg.has_gemini else "FALLBACK",
+            "realtime_us": "CONFIGURED" if (cfg.alpaca_api_key or cfg.finnhub_api_key) else "EOD_FALLBACK",
+            "realtime_india": "CONFIGURED" if (cfg.angel_api_key or cfg.fyers_app_id or cfg.dhan_access_token) else "EOD_FALLBACK",
+        },
+        "rate_limits": rate_limits.snapshot(),
+    }
 
 
 @app.get("/api/health")
@@ -101,6 +466,21 @@ def health() -> dict:
 @app.get("/api/health/deep")
 def health_deep() -> dict:
     return hub.get_health_deep()
+
+
+def _flow_status(flow: dict, today: date) -> str:
+    try:
+        day = date.fromisoformat(flow["trade_date"])
+    except (ValueError, TypeError, KeyError):
+        return "DEGRADED"
+    if not flow.get("available") or day > today or day.weekday() >= 5:
+        return "DEGRADED"
+    previous = today - timedelta(days=1)
+    while previous.weekday() >= 5:
+        previous -= timedelta(days=1)
+    if day < previous:
+        return "STALE"
+    return "VERIFIED" if flow.get("combined_net_cr") is not None else "DEGRADED"
 
 
 @app.get("/api/overview")
@@ -122,7 +502,15 @@ def overview() -> dict:
         "events": [e.model_dump(mode="json") for e in hub.events[:12]],
         "sectors": [s.model_dump(mode="json") for s in hub.sectors],
         "open_ipos_count": sum(1 for i in hub.ipos if i.status == "OPEN" and i.freshness_label != "SYNTHETIC_FIXTURE"),
-        "official_telemetry": hub.official_telemetry,
+        "official_telemetry": {
+            **hub.official_telemetry,
+            "nse_fii_dii": {
+                **hub.nse_fii_dii,
+                "status": "STALE" if hub.last_refresh_failed else _flow_status(
+                    hub.nse_fii_dii, datetime.now(IST).date()
+                ),
+            },
+        },
         "integrations": {
             "gemini_enabled": settings.has_gemini,
             "fred_enabled": bool(settings.fred_api_key.strip()),
@@ -199,8 +587,38 @@ def macro() -> dict:
 
 
 @app.get("/api/gods-eye")
-def gods_eye() -> dict:
+def gods_eye(comparison: bool = False) -> dict:
+    events = []
+    for event in hub.events:
+        if not comparison:
+            events.append(event.model_dump(mode="json"))
+            continue
+        report = event.model_dump(mode="json", exclude={"impacts"})
+        p = event.provenance
+        mapped = hub.event_comparisons.get(event.event_id, event.impacts)
+        eligible = (
+            p.status == "VERIFIED" and p.source_tier != "T4_UNVERIFIED"
+            and p.freshness_label not in ("UNKNOWN", "SYNTHETIC_FIXTURE")
+        )
+        report["impacts"] = [band.model_dump(mode="json") for band in mapped] if eligible else []
+        if p.status == "CORROBORATING" and p.freshness_label not in ("UNKNOWN", "SYNTHETIC_FIXTURE"):
+            # Report potential connections only, without projected values or directional ranking.
+            report["exposures"] = [
+                band.model_dump(mode="json", include={"symbol", "company_name", "market", "sector", "causal_path"})
+                for band in sorted(mapped, key=lambda b: b.symbol)
+            ]
+        events.append(report)
+    moves = {}
+    if comparison:
+        for q in hub.quotes:
+            status = quote_status(q)
+            moves[q.symbol] = {
+                "change_pct": q.change_pct if status == "VERIFIED" else None,
+                "status": status.value, "freshness": q.provenance.freshness_label.value,
+                "as_of": q.provenance.published_at_utc.isoformat(),
+            }
     return {
+        **({"market_moves": moves} if comparison else {}),
         "regime": hub.regime,
         "middle_east_risk_score": hub.middle_east_risk_score,
         "official_telemetry": hub.official_telemetry,
@@ -217,7 +635,7 @@ def gods_eye() -> dict:
             }
             for cp in CHOKEPOINTS
         ],
-        "events": [e.model_dump(mode="json") for e in hub.events],
+        "events": events,
         "sectors": [s.model_dump(mode="json") for s in hub.sectors],
         "sebi_notices": hub.sebi_notices,
     }
@@ -227,6 +645,43 @@ def gods_eye() -> dict:
 def ipos(include_sme: bool = Query(True)) -> list[dict]:
     rows = hub.ipos if include_sme else [i for i in hub.ipos if i.board != "SME"]
     return [i.model_dump(mode="json") for i in rows]
+
+
+def _realized_volatility(symbol: str) -> float | None:
+    """Annualize the last 63 daily log returns without substituting fallback prices."""
+    frame = hub.ohlcv_map.get(symbol)
+    if frame is None or "Close" not in frame or len(frame) < 64:
+        return None
+    closes = frame["Close"].tail(64).tolist()
+    if not all(math.isfinite(p) and p > 0 for p in closes):
+        return None
+    returns = [math.log(b / a) for a, b in pairwise(closes)]
+    return round(statistics.stdev(returns) * math.sqrt(252) * 100, 2)
+
+
+@app.post("/api/derivatives/payoff")
+def payoff_preview(data: Payoff) -> dict:
+    try:
+        return payoff(data)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.get("/api/derivatives/{symbol}/curve")
+async def term_structure(symbol: str) -> dict:
+    # Sequential requests reuse the adapters' expiry caches and circuit breakers.
+    points = {}
+    for tenor in TENORS:
+        result = await derivatives(symbol, tenor)
+        if result["spot_status"] != "VERIFIED":
+            return {"status": result["spot_status"], "points": []}
+        if result["atm_iv_observed"] and result["chain_source"] != "modeled_fixture":
+            points[result["expiry"]] = {k: result[k] for k in (
+                "expiry", "days_to_expiry", "atm_iv_pct", "skew_25d_pct", "risk_free_rate", "rate_source",
+            )}
+            points[result["expiry"]]["tenor"] = tenor
+    return {"status": "OBSERVED" if len(points) >= 2 else "INSUFFICIENT_DATA",
+            "points": [points[key] for key in sorted(points)]}
 
 
 @app.get("/api/derivatives/{symbol}")
@@ -246,6 +701,7 @@ async def derivatives(symbol: str, days_to_expiry: int = Query(14, ge=1, le=90))
         fresh = q.provenance.freshness_label
     base_iv = 0.27 if hub.regime == "CRISIS" else (0.22 if hub.regime == "ELEVATED" else 0.17)
 
+    realized = _realized_volatility(symbol)
     live_chain = None
     chain_source = "modeled_fixture"
     if map_bloomlite_to_nse_symbol(symbol):
@@ -272,12 +728,35 @@ async def derivatives(symbol: str, days_to_expiry: int = Query(14, ge=1, le=90))
         if live_chain:
             chain_source = "yfinance_live"
 
+    status = quote_status(q).value if q else "DEGRADED"
+    chain_status = "OBSERVED" if live_chain else "SYNTHETIC_FIXTURE"
+    if q and live_chain and chain_source == "nse_live":
+        try:
+            chain_day = datetime.strptime(live_chain["exchange_timestamp"], "%d-%b-%Y %H:%M:%S").date()
+            if chain_day != q.provenance.published_at_utc.date():
+                chain_status = "STALE"
+        except (KeyError, TypeError, ValueError):
+            chain_status = "DEGRADED"
+    observed_iv = live_chain.get("atm_iv_pct") if live_chain else None
+    if chain_status != "OBSERVED":
+        observed_iv = None
+    if status != "VERIFIED":
+        realized = None
+    dte = live_chain["days_to_expiry"] if live_chain else days_to_expiry
+    rate, rate_source = (treasury_rate(hub.official_telemetry.get("fred", []), dte, datetime.now(ET).date())
+                         if market == "US" else (None, "Estimated"))
+    dividend = next((r.get("dividend_yield_pct") for r in hub.screener_rows if r["symbol"] == symbol), None)
+    if dividend is not None and not 0 <= dividend <= 100:
+        dividend = None
     summary = build_options_summary(
+        risk_free_rate=rate,
+        dividend_yield=(dividend or 0) / 100,
+        realized_vol_pct=realized if observed_iv is not None else None,
         symbol=symbol,
         market=market,
         spot_price=spot,
         base_iv=base_iv,
-        days_to_expiry=live_chain["days_to_expiry"] if live_chain else days_to_expiry,
+        days_to_expiry=dte,
         oi_rows=live_chain["oi_rows"] if live_chain else None,
         freshness_label=fresh,
         spot_change_pct=q.change_pct if q else 0.0,
@@ -287,9 +766,25 @@ async def derivatives(symbol: str, days_to_expiry: int = Query(14, ge=1, le=90))
         atm_iv_override_pct=live_chain["atm_iv_pct"] if live_chain else None,
         real_oi_change_pct=live_chain.get("oi_change_pct") if live_chain else None,
     )
+    rank = None
+    if (q and status == "VERIFIED" and live_chain and observed_iv is not None
+            and summary.skew_25d_pct is not None):
+        session = q.provenance.published_at_utc.date()
+        rank = await asyncio.to_thread(skew_rank, symbol, session, summary.expiry, dte, summary.skew_25d_pct)
+    modeled_prices = not live_chain or any(
+        not row.get("call_last") or not row.get("put_last") for row in live_chain["oi_rows"]
+    )
     return {
         **summary.model_dump(mode="json"),
-        "spot_status": q.provenance.status.value if q else "DEGRADED",
+        "days_to_expiry": dte,
+        "rate_source": rate_source,
+        "dividend_yield_pct": dividend,
+        "skew_rank": rank,
+        "chain_status": chain_status,
+        "modeled_prices": modeled_prices,
+        "spot_status": status,
+        "realized_vol_63d_pct": realized,
+        "atm_iv_observed": observed_iv is not None,
         "chain_source": chain_source,
         "exchange_timestamp": live_chain.get("exchange_timestamp") if live_chain else None,
         "total_oi_change": live_chain.get("total_oi_change") if live_chain else None,
@@ -343,7 +838,15 @@ def stock_detail(symbol: str) -> dict:
 
 @app.get("/api/calibration")
 def calibration() -> dict:
-    return get_calibration_report().model_dump(mode="json")
+    benchmarks = {
+        market: hub.ohlcv_map[symbol]["Close"].dropna()
+        for market, symbol in (("US", "SPY"), ("IN", "^NSEI"))
+        if symbol in hub.ohlcv_map and symbol in hub.quote_map and quote_status(hub.quote_map[symbol]) == "VERIFIED"
+    }
+    return {
+        **get_calibration_report(benchmarks).model_dump(mode="json"),
+        "offline_challenger_21d": hub.official_telemetry.get("offline_challenger_21d"),
+    }
 
 
 class SaveScreenBody(BaseModel):

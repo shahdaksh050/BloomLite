@@ -1110,7 +1110,7 @@ export default function ScreenerPage() {
                 Full Stock View
               </Link>
               <Link
-                href="/derivatives"
+                href={`/derivatives?symbol=${encodeURIComponent(selected.symbol)}`}
                 className="flex-1 text-center rounded-md border border-[#2a2f3a] bg-[#171a20] hover:border-[#404856] text-[#eceef1] py-2 text-xs font-medium"
               >
                 Options Chain

@@ -6,7 +6,12 @@ import { ArrowUpRight } from "lucide-react";
 import type { VerifiedEvent } from "@/lib/api";
 import { TrustBadge } from "./Badges";
 
-export function LayeredEventCard({ event }: { event: VerifiedEvent }) {
+export function LayeredEventCard({ event, onCompare }: { event: VerifiedEvent; onCompare?: () => void }) {
+  const p = event.provenance;
+  const verified = p.status === "VERIFIED" && p.source_tier !== "T4_UNVERIFIED"
+    && !["SYNTHETIC_FIXTURE", "UNKNOWN"].includes(p.freshness_label);
+  const canCompare = (verified || p.status === "CORROBORATING")
+    && Boolean(event.impacts.length || event.exposures?.length);
   const [layer, setLayer] = useState<1 | 2 | 3>(1);
 
   return (
@@ -19,7 +24,7 @@ export function LayeredEventCard({ event }: { event: VerifiedEvent }) {
           </span>
         </div>
 
-        <div className="inline-flex rounded border border-[#23272f] bg-[#0a0b0d] p-0.5 text-[10.5px]">
+        <div className="inline-flex rounded-md border border-[#23272f] bg-[#0e1014] p-0.5 text-[10.5px]">
           {(
             [
               [1, "Summary"],
@@ -31,8 +36,8 @@ export function LayeredEventCard({ event }: { event: VerifiedEvent }) {
               key={id}
               aria-pressed={layer === id}
               onClick={() => setLayer(id)}
-              className={`rounded-sm px-2 py-0.5 transition-colors cursor-pointer ${
-                layer === id ? "bg-[#23272f] text-[#eceef1] font-medium" : "text-[#929ba9] hover:text-[#9aa1ac]"
+              className={`rounded px-2 py-0.5 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#404856] ${
+                layer === id ? "bg-[#23272f] text-[#eceef1] font-medium" : "text-[#929ba9] hover:text-[#eceef1]"
               }`}
             >
               {name}
@@ -44,17 +49,22 @@ export function LayeredEventCard({ event }: { event: VerifiedEvent }) {
       <h3 className="text-[13.5px] font-medium leading-snug text-[#eceef1]">{event.summary.headline}</h3>
 
       {layer === 1 && (
-        <p className="text-[12.5px] text-[#9aa1ac] leading-relaxed mt-1">{event.summary.eli10}</p>
+        <p className="text-[12.5px] text-[#9aa1ac] leading-relaxed mt-1 line-clamp-2">{event.summary.eli10}</p>
       )}
 
       {layer === 2 && (
         <div className="mt-2 space-y-2">
           <p className="text-[12.5px] text-[#9aa1ac] leading-relaxed">{event.summary.investor_detail}</p>
-          {event.impacts.length > 0 && (
+          {!verified && <p className="text-xs text-[#f5ca62]">Stock projections withheld · {p.status}</p>}
+          {canCompare && (onCompare
+            ? <button onClick={onCompare} className="text-xs hover:underline">Compare exposed stocks →</button>
+            : <Link prefetch={false} href={`/gods-eye?event=${encodeURIComponent(event.event_id)}`} className="inline-block text-xs hover:underline">Compare exposed stocks →</Link>)}
+          {verified && event.impacts.length > 0 && (
             <div className="flex flex-wrap gap-1.5">
               {event.impacts.slice(0, 6).map((b) => (
                 <Link
                   key={`${event.event_id}-${b.symbol}`}
+                  prefetch={false}
                   href={`/stock/${encodeURIComponent(b.symbol)}`}
                   className="inline-flex items-center gap-1.5 rounded border border-[#23272f] bg-[#0a0b0d] px-2 py-1 text-[11px] font-mono hover:border-[#404856]"
                 >

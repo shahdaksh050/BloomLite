@@ -9,24 +9,31 @@ export function TrustBadge({ provenance }: { provenance: Provenance }) {
     T4_UNVERIFIED: "T4 Unverified",
   }[provenance.source_tier];
 
-  const isWarn =
+  const isCritical =
     provenance.status === "CONFLICTING" ||
-    provenance.status === "STALE" ||
-    provenance.status === "DEGRADED" ||
-    provenance.source_tier === "T4_UNVERIFIED";
+    provenance.status === "DEGRADED";
+  const isStale = provenance.status === "STALE";
+  const isUnverified =
+    provenance.source_tier === "T4_UNVERIFIED" ||
+    provenance.status === "CORROBORATING";
 
-  const color =
-    provenance.status === "CONFLICTING" || provenance.status === "DEGRADED"
-      ? "border-[#e5484d]/35 text-[#f28b8f] bg-[#e5484d]/10"
-      : provenance.source_tier === "T1_REGULATORY"
-      ? "border-[#10b981]/30 text-[#6ee7b7] bg-[#10b981]/10"
-      : isWarn
-      ? "border-[#eab308]/35 text-[#fde047] bg-[#eab308]/10"
-      : "border-[#2a2f3a] text-[#9aa1ac] bg-[#171a20]";
+  const color = isCritical
+    ? "border-[#e5484d]/35 text-[#f28b8f] bg-[#e5484d]/10"
+    : provenance.source_tier === "T1_REGULATORY" && !isStale
+    ? "border-[#10b981]/30 text-[#6ee7b7] bg-[#10b981]/[0.08]"
+    : isStale
+    ? "border-[#eab308]/35 text-[#fcd34d] bg-[#eab308]/10"
+    : isUnverified
+    ? "border-[#eab308]/20 text-[#d4b663] bg-[#eab308]/[0.05]"
+    : "border-[#2a2f3a] text-[#9aa1ac] bg-[#171a20]";
 
   return (
-    <span className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-mono uppercase tracking-wide ${color}`}>
-      {isWarn ? <AlertTriangle className="h-2.5 w-2.5" /> : <CheckCircle2 className="h-2.5 w-2.5" />}
+    <span className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-mono uppercase tracking-wide ${color}`}>
+      {isCritical || isStale || isUnverified ? (
+        <AlertTriangle className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+      ) : (
+        <CheckCircle2 className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+      )}
       {tierLabel} · {provenance.freshness_label}
       {provenance.status !== "VERIFIED" && <span>· {provenance.status}</span>}
     </span>

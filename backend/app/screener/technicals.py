@@ -80,6 +80,57 @@ def _pct_return(close: pd.Series, lookback: int) -> float | None:
     return round((last - base) / base * 100.0, 2)
 
 
+def _skip_month_momentum(close: pd.Series, total_lookback: int, skip_days: int = 21) -> float | None:
+    """Jegadeesh-Titman momentum skipping recent 1M (~21 trading days) to avoid short-term reversal."""
+    if len(close) <= total_lookback or len(close) <= skip_days + 1:
+        return None
+    end_px = float(close.iloc[-1 - skip_days])
+    start_px = float(close.iloc[-1 - total_lookback])
+    if start_px <= 0 or end_px <= 0:
+        return None
+    return round((end_px - start_px) / start_px * 100.0, 2)
+
+
+def _compute_ewma_vol_ann(log_ret: pd.Series, lam: float = 0.94) -> float:
+    """RiskMetrics lambda=0.94 exponentially weighted annualized volatility (%)."""
+    if len(log_ret) < 5:
+        return 22.0
+    r2 = (log_ret.astype(float).values) ** 2
+    var = float(r2[: min(10, len(r2))].mean())
+    for val in r2:
+        var = lam * var + (1.0 - lam) * float(val)
+    return round(max(4.0, math.sqrt(max(var, 0.0) * 252.0) * 100.0), 1)
+
+
+def _compute_frac_diff_z(close: pd.Series, d: float = 0.4, max_window: int = 40) -> float:
+    """
+    Fixed-window fractional differentiation (Lopez de Prado, d=0.4) Z-score of log close.
+    Preserves long-range trend memory while stripping non-stationary unit-root drift.
+    """
+    n = len(close)
+    if n < 25:
+        return 0.0
+    log_c = np.log(close.astype(float).values)
+    w = [1.0]
+    for k in range(1, min(max_window, n)):
+        wk = -w[-1] * (d - k + 1.0) / k
+        if abs(wk) < 1e-3:
+            break
+        w.append(wk)
+    weights = np.array(w[::-1], dtype=float)
+    win = len(weights)
+    if n < win + 5:
+        return 0.0
+    fd = np.convolve(log_c, weights[::-1], mode="valid")
+    if len(fd) < 5:
+        return 0.0
+    tail = fd[-min(60, len(fd)) :]
+    sd = float(np.std(tail))
+    if sd <= 1e-8 or not math.isfinite(sd):
+        return 0.0
+    return round(max(-4.0, min(4.0, float((fd[-1] - np.mean(tail)) / sd))), 2)
+
+
 def compute_technicals(
     ohlcv: pd.DataFrame | None,
     *,
@@ -131,11 +182,17 @@ def compute_technicals(
             "perf_3m_pct": None,
             "perf_6m_pct": None,
             "perf_1y_pct": None,
+            "mom_6_1_pct": None,
+            "mom_12_1_pct": None,
+            "idio_mom_3m_pct": None,
             "rs_vs_bench_3m": None,
             "rs_rank": 50,
             "z_score_20": 0.0,
+            "frac_diff_z": 0.0,
             "max_drawdown_90d_pct": 0.0,
             "annualized_vol_pct": 22.0,
+            "ewma_vol_ann_pct": 22.0,
+            "vol_scale_factor": 0.91,
             "minervini_score": 0,
             "minervini_pass": False,
             "rvol": fallback_rvol,
@@ -265,11 +322,15 @@ def compute_technicals(
     perf_3m = _pct_return(close, 63)
     perf_6m = _pct_return(close, 126)
     perf_1y = _pct_return(close, 252) if n >= 253 else _pct_return(close, max(1, n - 1))
+    # Institutional skip-month momentum (avoids 1M short-term reversal)
+    mom_6_1 = _skip_month_momentum(close, 126, skip_days=21)
+    mom_12_1 = _skip_month_momentum(close, 252 if n >= 253 else max(42, n - 1), skip_days=21) if n >= 180 else None
 
     rs_vs_bench = round(perf_3m - bench_ret_3m, 2) if (perf_3m is not None and bench_ret_3m is not None) else None
 
     std20_val = float(std20_s.iloc[-1])
     z20 = round((last - float(sma20_s.iloc[-1])) / std20_val, 2) if std20_val > 1e-6 else 0.0
+    frac_diff_z = _compute_frac_diff_z(close, d=0.4)
 
     # 90-day Max Drawdown & Annualized Volatility
     win_90 = win_252.iloc[-min(len(win_252), 90) :]
@@ -279,6 +340,9 @@ def compute_technicals(
 
     log_ret = np.log(close / close.shift(1)).dropna()
     ann_vol = round(float(log_ret.tail(63).std() * math.sqrt(252) * 100.0), 1) if len(log_ret) >= 5 else 22.0
+    ewma_vol = _compute_ewma_vol_ann(log_ret, lam=0.94)
+    # AQR / Barroso-Santa-Clara volatility-target scalar (target 20% annualized vol)
+    vol_scale = round(max(0.25, min(2.0, 20.0 / max(ewma_vol, 4.0))), 2)
 
     # RVOL (latest vs 20D avg volume)
     vol_avg20 = float(vol.iloc[:-1].tail(20).mean()) if len(vol) >= 2 else 0.0
@@ -373,11 +437,17 @@ def compute_technicals(
         "perf_3m_pct": perf_3m,
         "perf_6m_pct": perf_6m,
         "perf_1y_pct": perf_1y,
+        "mom_6_1_pct": mom_6_1,
+        "mom_12_1_pct": mom_12_1,
+        "idio_mom_3m_pct": rs_vs_bench,
         "rs_vs_bench_3m": rs_vs_bench,
         "rs_rank": 50,
         "z_score_20": z20,
+        "frac_diff_z": frac_diff_z,
         "max_drawdown_90d_pct": max_dd,
         "annualized_vol_pct": ann_vol,
+        "ewma_vol_ann_pct": ewma_vol,
+        "vol_scale_factor": vol_scale,
         "minervini_score": minervini_base,
         "minervini_pass": False,
         "rvol": rvol,

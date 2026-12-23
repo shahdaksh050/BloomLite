@@ -11,7 +11,8 @@ Covers:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from itertools import pairwise
+from functools import lru_cache
+from itertools import islice, pairwise
 from typing import Literal
 
 import networkx as nx
@@ -192,7 +193,7 @@ def build_exposure_graph() -> nx.DiGraph:
     # Macro -> Sector signed sensitivities
     macro_sector_edges = [
         # Oil shock
-        ("BRENT_CRUDE", "ENERGY", +0.78, "Upstream realization expands with crude"),
+        ("BRENT_CRUDE", "ENERGY", +0.78, "Oil producers can earn more per barrel when crude rises"),
         ("BRENT_CRUDE", "AVIATION", -0.82, "Jet fuel is ~35-40% of airline costs"),
         ("BRENT_CRUDE", "CHEMICALS_PAINTS", -0.68, "Crude derivatives drive paint/chemical input costs"),
         ("BRENT_CRUDE", "AUTO_EV", -0.40, "Higher fuel prices soften ICE demand"),
@@ -229,19 +230,18 @@ def build_exposure_graph() -> nx.DiGraph:
     for src, dst, w, why in macro_sector_edges:
         g.add_edge(src, dst, weight=w, reason=why)
 
-    # Sector -> Asset idiosyncratic multipliers (e.g., BPCL refiner hurt by crude surge unlike ONGC!)
+    # Explain why a company can react differently from the sector average.
     overrides = {
-        "BPCL.NS": {"ENERGY": -0.38},  # OMCs face marketing margin squeeze on sudden crude spikes
-        "RELIANCE.NS": {"ENERGY": +0.42},  # Diversified O2C + Jio/Retail dampens pure crude beta
-        "TITAN.NS": {"SAFE_HAVEN_GOLD": +0.35},  # Jewelry benefits partially, vol hurts near-term demand
-        "DIXON.NS": {"SEMICONDUCTORS": -0.45},
+        "BPCL.NS": (-0.38, "Sudden crude cost increases can squeeze fuel marketing margins"),
+        "RELIANCE.NS": (0.42, "Retail and telecom dilute the impact of crude on the group"),
+        "TITAN.NS": (0.35, "Jewellery demand can offset part of the benefit from rising gold"),
+        "DIXON.NS": (0.45, "Component shortages can delay electronics assembly"),
     }
     for asset in UNIVERSE:
         if asset.symbol.startswith("^"):
             continue
-        sec_map = overrides.get(asset.symbol, {asset.sector: 1.0})
-        for sec_id, mult in sec_map.items():
-            g.add_edge(sec_id, asset.symbol, weight=mult, reason=f"Primary {sec_id.lower()} exposure")
+        mult, reason = overrides.get(asset.symbol, (1.0, ""))
+        g.add_edge(asset.sector, asset.symbol, weight=mult, reason=reason)
 
     return g
 
@@ -251,6 +251,13 @@ GRAPH = build_exposure_graph()
 
 def _regime_multiplier(regime: RegimeCode) -> float:
     return {"CALM": 1.0, "ELEVATED": 1.25, "CRISIS": 1.55}[regime]
+
+
+@lru_cache(maxsize=4096)
+def _exposure_paths(seed: str, symbol: str) -> tuple[tuple[str, ...], ...]:
+    """Reuse only static graph paths. Recompute weights and forecasts for each event."""
+    paths = nx.all_simple_paths(GRAPH, seed, symbol, cutoff=3)
+    return tuple(tuple(path) for path in islice(paths, 4))
 
 
 def score_event_impacts(
@@ -264,7 +271,7 @@ def score_event_impacts(
     regime: RegimeCode = "ELEVATED",
     horizon: Literal["1h", "1d", "5d", "30d"] = "5d",
     source_trust: float = 0.80,
-    model_version: str = "champion-v1.0",
+    model_version: str = "exposure-v2",
     max_results: int = 12,
     elasticity_overrides: dict[str, float] | None = None,
 ) -> list[ImpactBand]:
@@ -280,49 +287,49 @@ def score_event_impacts(
     best_path: dict[str, list[str]] = {}
     best_reason: dict[str, str] = {}
 
-    seeds: list[tuple[str, float]] = []
-    for cp in chokepoints:
-        if cp in GRAPH:
-            seeds.append((cp, 1.0))
+    # Count each macro channel once. Prefer the strongest named route over
+    # an echo of the same driver in the headline (e.g. Hormuz plus Brent).
+    channels: dict[str, tuple[str, float]] = {}
+    for cp in sorted(set(chokepoints)):
+        if cp not in GRAPH:
+            continue
+        for channel, edge in GRAPH[cp].items():
+            if channel not in channels or edge["weight"] > channels[channel][1]:
+                channels[channel] = (cp, edge["weight"])
     for tag in shock_tags:
         if tag in GRAPH:
-            seeds.append((tag, 0.90))
-    if not seeds:
-        seeds.extend((sec, 0.70) for sec in dict.fromkeys(affected_sectors) if sec in GRAPH)
+            channels.setdefault(tag, (tag, 0.90))
+    # A sector name alone supplies context but no direction for a price shock.
 
-    # Propagate through Chokepoint -> Macro -> Sector -> Asset
-    for seed_node, seed_w in seeds:
-        for asset in UNIVERSE:
-            if asset.symbol.startswith("^") or asset.symbol.endswith("=F") or asset.symbol.endswith("=X"):
+    for asset in UNIVERSE if channels else ():
+        sym = asset.symbol
+        if sym.startswith("^") or sym.endswith(("=F", "=X")):
+            continue
+        effects: list[tuple[float, tuple[str, ...]]] = []
+        for channel in sorted(channels):
+            # Currency translation into rupees applies only to Indian issuers.
+            if channel == "USD_STRENGTH" and asset.market != "IN":
                 continue
-            if not nx.has_path(GRAPH, seed_node, asset.symbol):
-                continue
-            paths = list(nx.all_simple_paths(GRAPH, seed_node, asset.symbol, cutoff=3))
-            if not paths:
-                continue
-            asset_effect = 0.0
-            strongest_edge = 0.0
-            chosen_path: list[str] = []
-            chosen_reason = ""
-            for p in paths[:4]:
-                prod = seed_w
-                reasons = []
-                for u, v in pairwise(p):
-                    ed = GRAPH[u][v]
-                    prod *= float(ed["weight"])
-                    reasons.append(ed.get("reason", ""))
-                # Damping per hop so multi-path echoes don't explode
-                contrib = prod * 0.72
-                asset_effect += contrib
-                if abs(contrib) > strongest_edge:
-                    strongest_edge = abs(contrib)
-                    chosen_path = [GRAPH.nodes[n].get("label", n) for n in p]
-                    chosen_reason = " → ".join(r for r in reasons if r)[:240]
-            prev = scores.get(asset.symbol, 0.0)
-            scores[asset.symbol] = prev + asset_effect
-            if asset.symbol not in best_path or strongest_edge > abs(prev):
-                best_path[asset.symbol] = chosen_path
-                best_reason[asset.symbol] = chosen_reason
+            origin, weight = channels[channel]
+            for path in _exposure_paths(channel, sym):
+                contribution = weight * 0.72
+                for u, v in pairwise(path):
+                    contribution *= GRAPH[u][v]["weight"]
+                full_path = path if channel == origin else (origin, *path)
+                effects.append((contribution, full_path))
+        if not effects:
+            continue
+        net = sum(value for value, _ in effects)
+        scores[sym] = net
+        # Show the strongest route supporting the net direction, even with offsets.
+        _, path = max(effects, key=lambda effect: effect[0] if net >= 0 else -effect[0])
+        best_path[sym] = [GRAPH.nodes[node].get("label", node) for node in path]
+        reasons = [GRAPH[u][v]["reason"] for u, v in pairwise(path) if GRAPH[u][v]["reason"]]
+        if GRAPH[path[-2]][sym]["weight"] < 0:
+            reasons = reasons[-1:]
+        best_reason[sym] = ". ".join(reasons) or f"Sector exposure through {best_path[sym][-2]}"
+        if any(value * net < 0 for value, _ in effects):
+            best_reason[sym] += ". Other channels partly offset this effect"
 
     # Direct company mentions override/add direct shock
     for sym in affected_symbols:

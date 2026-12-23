@@ -8,12 +8,14 @@ so callers fail closed or fall back honestly to labeled fixtures.
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import json
 import math
 import re
 import time
 import xml.etree.ElementTree as ET
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 from urllib.parse import quote as url_quote
 
@@ -41,9 +43,16 @@ _IPO_TTL_SECONDS = 600.0  # 10 min cache
 
 _OPT_CACHE: dict[str, tuple[float, dict[str, Any] | None]] = {}
 _OPT_TTL_SECONDS = 900.0  # 15 min cache
+_EXPIRY_CACHE: dict[str, tuple[float, list[str]]] = {}
 
 _SEBI_CACHE: tuple[float, list[dict[str, Any]]] | None = None
 _SEBI_TTL_SECONDS = 900.0
+
+_FII_DII_CACHE: tuple[float, dict[str, Any]] | None = None
+_FII_DII_TTL_SECONDS = 900.0  # 15 min cache
+
+_DELIVERY_CACHE: tuple[float, dict[str, dict[str, Any]]] | None = None
+_DELIVERY_TTL_SECONDS = 6 * 3600.0  # 6h cache (published nightly)
 
 
 def _safe_float(val: Any) -> float | None:
@@ -386,8 +395,8 @@ def parse_nse_option_chain_v3(
         p_vol = _safe_int(pe.get("totalTradedVolume"))
         if c_oi == 0 and p_oi == 0:
             continue
-        c_iv = _clean_iv(ce.get("impliedVolatility"), fallback_iv)
-        p_iv = _clean_iv(pe.get("impliedVolatility"), fallback_iv)
+        c_iv = _clean_iv(ce.get("impliedVolatility"), 0.0)
+        p_iv = _clean_iv(pe.get("impliedVolatility"), 0.0)
         c_last = _safe_float(ce.get("lastPrice"))
         p_last = _safe_float(pe.get("lastPrice"))
         total_oi += c_oi + p_oi
@@ -401,8 +410,10 @@ def parse_nse_option_chain_v3(
             "strike": k,
             "call_oi": c_oi,
             "put_oi": p_oi,
-            "call_iv": c_iv,
-            "put_iv": p_iv,
+            "call_iv": c_iv or fallback_iv,
+            "put_iv": p_iv or fallback_iv,
+            "call_iv_observed": c_iv > 0,
+            "put_iv_observed": p_iv > 0,
             "call_vol": c_vol,
             "put_vol": p_vol,
             "call_last": c_last if c_last and c_last > 0 else None,
@@ -416,8 +427,8 @@ def parse_nse_option_chain_v3(
     ordered.sort(key=lambda x: x["strike"])
 
     nearest = sorted(ordered, key=lambda x: abs(x["strike"] - underlying))[:2]
-    iv_samples = [v for r in nearest for v in (r["call_iv"], r["put_iv"]) if 0.05 <= v <= 3.0]
-    atm_iv_pct = round(sum(iv_samples) / len(iv_samples) * 100.0, 2) if iv_samples else round(fallback_iv * 100.0, 2)
+    iv_samples = [r[key] for r in nearest for key in ("call_iv", "put_iv") if r[key + "_observed"]]
+    atm_iv_pct = round(sum(iv_samples) / len(iv_samples) * 100.0, 2) if iv_samples else None
     vol_oi_ratio = round(min(10.0, total_vol / max(total_oi, 1)), 2)
 
     try:
@@ -445,6 +456,34 @@ def parse_nse_option_chain_v3(
     }
 
 
+async def _listed_expiries(nse_sym: str) -> list[str]:
+    now = time.monotonic()
+    cached = _EXPIRY_CACHE.get(nse_sym)
+    if cached and now - cached[0] < _OPT_TTL_SECONDS:
+        return cached[1]
+    url = "https://www.nseindia.com/api/option-chain-contract-info?symbol=" + url_quote(nse_sym, safe="")
+    raw, _ = await safe_fetch_bytes(url, timeout=6.0, headers=_NSE_OPT_HEADERS)
+    payload = json.loads(raw)
+    expiries = [s for s in payload.get("expiryDates") or [] if isinstance(s, str)]
+    _EXPIRY_CACHE[nse_sym] = now, expiries
+    return expiries
+
+
+async def nifty_expiries() -> list[date]:
+    try:
+        dates = await _listed_expiries("NIFTY")
+    except Exception:  # noqa: BLE001 — optional NSE data must not suppress other calendar lanes
+        _EXPIRY_CACHE["NIFTY"] = time.monotonic(), []
+        return []
+    result = set()
+    for raw in dates:
+        try:
+            result.add(datetime.strptime(raw.strip(), "%d-%b-%Y").date())
+        except ValueError:
+            continue
+    return sorted(result)
+
+
 async def fetch_india_option_chain(
     symbol: str,
     spot_price: float,
@@ -470,11 +509,7 @@ async def fetch_india_option_chain(
 
     try:
         enc_sym = url_quote(nse_sym, safe="")
-        info_url = f"https://www.nseindia.com/api/option-chain-contract-info?symbol={enc_sym}"
-        info_bytes, _ = await safe_fetch_bytes(info_url, timeout=10.0, headers=_NSE_OPT_HEADERS)
-        info_data = json.loads(info_bytes.decode("utf-8", errors="replace"))
-        expiries = info_data.get("expiryDates") if isinstance(info_data, dict) else []
-        picked = _pick_nse_expiry(list(expiries or []), preferred_days=preferred_days)
+        picked = _pick_nse_expiry(await _listed_expiries(nse_sym), preferred_days=preferred_days)
         if not picked:
             _OPT_CACHE[cache_key] = (now, None)
             return None
@@ -507,9 +542,198 @@ async def fetch_india_option_chain(
         return None
 
 
+def parse_nse_fii_dii(payload: Any) -> dict[str, Any]:
+    """Parse NSE /api/fiidiiTradeReact cash-market institutional flow table (INR Cr)."""
+    empty: dict[str, Any] = {
+        "available": False,
+        "source": "nse_live",
+        "trade_date": None,
+        "fii_buy_cr": None,
+        "fii_sell_cr": None,
+        "fii_net_cr": None,
+        "dii_buy_cr": None,
+        "dii_sell_cr": None,
+        "dii_net_cr": None,
+        "combined_net_cr": None,
+        "flow_regime": "UNKNOWN",
+    }
+    if not isinstance(payload, list) or not payload:
+        return empty
+
+    out = dict(empty)
+    for row in payload:
+        if not isinstance(row, dict):
+            continue
+        cat = str(row.get("category") or "").upper()
+        buy = _safe_float(row.get("buyValue"))
+        sell = _safe_float(row.get("sellValue"))
+        net = _safe_float(row.get("netValue"))
+        if net is None and buy is not None and sell is not None:
+            net = round(buy - sell, 2)
+        d_raw = row.get("date")
+        if not any(key in cat for key in ("FII", "FPI", "DII")):
+            continue
+        day = _parse_nse_date(d_raw) if d_raw else None
+        if not day or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) or (out["trade_date"] and out["trade_date"] != day):
+            return empty
+        out["trade_date"] = day
+        if "FII" in cat or "FPI" in cat:
+            out["fii_buy_cr"] = buy
+            out["fii_sell_cr"] = sell
+            out["fii_net_cr"] = net
+        elif "DII" in cat:
+            out["dii_buy_cr"] = buy
+            out["dii_sell_cr"] = sell
+            out["dii_net_cr"] = net
+
+    fii_n = out["fii_net_cr"]
+    dii_n = out["dii_net_cr"]
+    if fii_n is None and dii_n is None:
+        return empty
+
+    out["available"] = True
+    if fii_n is not None and dii_n is not None:
+        out["combined_net_cr"] = round(fii_n + dii_n, 2)
+        if fii_n > 0 and dii_n > 0:
+            out["flow_regime"] = "RISK_ON_DUAL_BUY"
+        elif fii_n < 0 and dii_n > 0:
+            out["flow_regime"] = "DII_ABSORBING_FII"
+        elif fii_n > 0 and dii_n < 0:
+            out["flow_regime"] = "FII_LED_RALLY"
+        elif fii_n < 0 and dii_n < 0:
+            out["flow_regime"] = "RISK_OFF_DUAL_SELL"
+    return out
+
+
+async def fetch_nse_fii_dii(circuits: CircuitRegistry | None = None) -> dict[str, Any]:
+    """Fetch latest daily FII/FPI vs DII cash-market net flows from NSE India."""
+    global _FII_DII_CACHE
+    now = time.monotonic()
+    if _FII_DII_CACHE and (now - _FII_DII_CACHE[0]) < _FII_DII_TTL_SECONDS:
+        return _FII_DII_CACHE[1]
+
+    cb = circuits.get("nse_fii_dii", failure_threshold=3, recovery_seconds=180) if circuits else None
+    if cb and not cb.allow():
+        return parse_nse_fii_dii([])
+
+    try:
+        headers = {**_NSE_HEADERS, "Referer": "https://www.nseindia.com/reports/fii-dii"}
+        body, _ = await safe_fetch_bytes(
+            "https://www.nseindia.com/api/fiidiiTradeReact", timeout=10.0, headers=headers
+        )
+        data = json.loads(body.decode("utf-8", errors="replace"))
+        parsed = parse_nse_fii_dii(data)
+        if parsed["available"]:
+            _FII_DII_CACHE = (now, parsed)
+            if cb:
+                cb.record_success()
+        elif cb:
+            cb.record_failure("EmptyFIIDII")
+        return parsed
+    except Exception as exc:  # noqa: BLE001 — third-party boundary
+        if cb:
+            cb.record_failure(type(exc).__name__)
+        return parse_nse_fii_dii([])
+
+
+def parse_nse_bhavcopy_delivery(
+    csv_text: str,
+    *,
+    symbols_filter: set[str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Parse NSE sec_bhavdata_full CSV for EQ-series delivery quantity and delivery %."""
+    if not csv_text or "SYMBOL" not in csv_text or "DELIV_PER" not in csv_text:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    reader = csv.DictReader(io.StringIO(csv_text))
+    for raw_row in reader:
+        if not isinstance(raw_row, dict):
+            continue
+        row = {str(k).strip().upper(): str(v).strip() for k, v in raw_row.items() if k is not None}
+        if row.get("SERIES") != "EQ":
+            continue
+        sym = row.get("SYMBOL", "").upper()
+        if not sym:
+            continue
+        bloom_sym = f"{sym}.NS"
+        if symbols_filter is not None and bloom_sym not in symbols_filter and sym not in symbols_filter:
+            continue
+        deliv_pct = _safe_float(row.get("DELIV_PER"))
+        if deliv_pct is None or not (0.0 <= deliv_pct <= 100.0):
+            continue
+        deliv_qty = _safe_int(row.get("DELIV_QTY"))
+        traded_qty = _safe_int(row.get("TTL_TRD_QNTY"))
+        trade_date = _parse_nse_date(row.get("DATE1"))
+        out[bloom_sym] = {
+            "delivery_pct": round(deliv_pct, 2),
+            "delivery_qty": deliv_qty,
+            "traded_qty": traded_qty,
+            "delivery_date": trade_date,
+            "delivery_source": "nse_bhavcopy",
+        }
+    return out
+
+
+async def fetch_nse_delivery_map(
+    circuits: CircuitRegistry | None = None,
+    *,
+    symbols: list[str] | None = None,
+    max_lookback_days: int = 5,
+) -> dict[str, dict[str, Any]]:
+    """Download latest NSE Full Bhavcopy CSV (walking back over weekends/holidays)."""
+    global _DELIVERY_CACHE
+    now = time.monotonic()
+    if _DELIVERY_CACHE and (now - _DELIVERY_CACHE[0]) < _DELIVERY_TTL_SECONDS:
+        cached = _DELIVERY_CACHE[1]
+        if symbols:
+            filt = {s.upper() for s in symbols}
+            return {k: v for k, v in cached.items() if k in filt}
+        return cached
+
+    cb = circuits.get("nse_bhavcopy", failure_threshold=3, recovery_seconds=300) if circuits else None
+    if cb and not cb.allow():
+        return {}
+
+    sym_filter = {s.upper() for s in symbols if s.upper().endswith(".NS")} if symbols else None
+    headers = {
+        "User-Agent": _NSE_HEADERS["User-Agent"],
+        "Accept": "text/csv,text/plain,*/*",
+        "Referer": "https://www.nseindia.com/all-reports",
+    }
+    today = date.today()
+    for offset in range(max_lookback_days + 1):
+        d = today - timedelta(days=offset)
+        if d.weekday() >= 5:
+            continue
+        url = f"https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{d.strftime('%d%m%Y')}.csv"
+        try:
+            body, _ = await safe_fetch_bytes(
+                url, timeout=12.0, max_bytes=10 * 1024 * 1024, headers=headers
+            )
+            text = body.decode("utf-8", errors="replace")
+            # Parse full map once and cache so all future queries are instant
+            parsed = parse_nse_bhavcopy_delivery(text, symbols_filter=None)
+            if parsed:
+                _DELIVERY_CACHE = (now, parsed)
+                if cb:
+                    cb.record_success()
+                if sym_filter:
+                    return {k: v for k, v in parsed.items() if k in sym_filter}
+                return parsed
+        except Exception as exc:  # noqa: BLE001 — try previous trading day on 404/holiday
+            _ = type(exc).__name__
+            continue
+    if cb:
+        cb.record_failure("NoBhavcopyFound")
+    return {}
+
+
 def clear_india_caches() -> None:
     """Reset in-memory caches (used by tests)."""
-    global _IPO_CACHE, _SEBI_CACHE
+    global _IPO_CACHE, _SEBI_CACHE, _FII_DII_CACHE, _DELIVERY_CACHE
     _IPO_CACHE = None
     _SEBI_CACHE = None
+    _FII_DII_CACHE = None
+    _DELIVERY_CACHE = None
     _OPT_CACHE.clear()
+    _EXPIRY_CACHE.clear()

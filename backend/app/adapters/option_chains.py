@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import math
 import time
-from datetime import date, datetime
+from datetime import datetime
 from typing import Any
 
+from app.adapters.yahoo import yahoo_session
 from app.core.reliability import CircuitRegistry
+from app.core.sessions import ET
 
 _CHAIN_CACHE: dict[str, tuple[float, dict[str, Any] | None]] = {}
 _CHAIN_TTL_SECONDS = 900.0  # 15 min cache respects Yahoo rate limits
@@ -57,7 +59,7 @@ def _safe_price(last_val: Any, bid_val: Any = None, ask_val: Any = None) -> floa
 def _pick_expiry(expirations: tuple[str, ...], preferred_days: int = 14) -> tuple[str, int] | None:
     if not expirations:
         return None
-    today = date.today()
+    today = datetime.now(ET).date()
     scored: list[tuple[int, int, str]] = []
     for exp in expirations:
         try:
@@ -108,7 +110,7 @@ def fetch_live_option_chain(
     try:
         import yfinance as yf  # type: ignore
 
-        ticker = yf.Ticker(symbol)
+        ticker = yf.Ticker(symbol, session=yahoo_session)
         exps = tuple(ticker.options or ())
         picked = _pick_expiry(exps, preferred_days=preferred_days)
         if not picked:
@@ -132,14 +134,15 @@ def fetch_live_option_chain(
                 continue
             oi = _safe_int(getattr(row, "openInterest", 0))
             vol = _safe_int(getattr(row, "volume", 0))
-            iv = _clean_iv(getattr(row, "impliedVolatility", fallback_iv), fallback_iv)
+            iv = _clean_iv(getattr(row, "impliedVolatility", None), 0.0)
             last_px = _safe_price(getattr(row, "lastPrice", None), getattr(row, "bid", None), getattr(row, "ask", None))
             total_oi += oi
             total_vol += vol
-            entry = strike_map.setdefault(k, {"strike": k, "call_oi": 0, "put_oi": 0, "call_iv": fallback_iv, "put_iv": fallback_iv, "call_vol": 0, "put_vol": 0, "call_last": None, "put_last": None})
+            entry = strike_map.setdefault(k, {"strike": k, "call_oi": 0, "put_oi": 0, "call_iv": fallback_iv, "put_iv": fallback_iv, "call_iv_observed": False, "put_iv_observed": False, "call_vol": 0, "put_vol": 0, "call_last": None, "put_last": None})
             entry["call_oi"] = oi
             entry["call_vol"] = vol
-            entry["call_iv"] = iv
+            entry["call_iv"] = iv or fallback_iv
+            entry["call_iv_observed"] = iv > 0
             entry["call_last"] = last_px
 
         for row in puts_df.itertuples(index=False):
@@ -148,14 +151,15 @@ def fetch_live_option_chain(
                 continue
             oi = _safe_int(getattr(row, "openInterest", 0))
             vol = _safe_int(getattr(row, "volume", 0))
-            iv = _clean_iv(getattr(row, "impliedVolatility", fallback_iv), fallback_iv)
+            iv = _clean_iv(getattr(row, "impliedVolatility", None), 0.0)
             last_px = _safe_price(getattr(row, "lastPrice", None), getattr(row, "bid", None), getattr(row, "ask", None))
             total_oi += oi
             total_vol += vol
-            entry = strike_map.setdefault(k, {"strike": k, "call_oi": 0, "put_oi": 0, "call_iv": fallback_iv, "put_iv": fallback_iv, "call_vol": 0, "put_vol": 0, "call_last": None, "put_last": None})
+            entry = strike_map.setdefault(k, {"strike": k, "call_oi": 0, "put_oi": 0, "call_iv": fallback_iv, "put_iv": fallback_iv, "call_iv_observed": False, "put_iv_observed": False, "call_vol": 0, "put_vol": 0, "call_last": None, "put_last": None})
             entry["put_oi"] = oi
             entry["put_vol"] = vol
-            entry["put_iv"] = iv
+            entry["put_iv"] = iv or fallback_iv
+            entry["put_iv_observed"] = iv > 0
             entry["put_last"] = last_px
 
         if total_oi <= 0 or not strike_map:
@@ -168,13 +172,8 @@ def fetch_live_option_chain(
 
         # Compute ATM IV from the 2 strikes closest to spot
         nearest = sorted(ordered, key=lambda x: abs(x["strike"] - spot_price))[:2]
-        iv_samples = [
-            v
-            for r in nearest
-            for v in (r["call_iv"], r["put_iv"])
-            if 0.05 <= v <= 3.0
-        ]
-        atm_iv_pct = round(sum(iv_samples) / len(iv_samples) * 100.0, 2) if iv_samples else round(fallback_iv * 100.0, 2)
+        iv_samples = [r[key] for r in nearest for key in ("call_iv", "put_iv") if r.get(key + "_observed")]
+        atm_iv_pct = round(sum(iv_samples) / len(iv_samples) * 100.0, 2) if iv_samples else None
         vol_oi_ratio = round(min(10.0, total_vol / max(total_oi, 1)), 2)
 
         result = {

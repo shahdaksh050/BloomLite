@@ -22,7 +22,15 @@ import pandas as pd
 
 from app.derivatives.options_engine import build_options_summary
 from app.impact_engine.knowledge_graph import ASSET_MAP, SECTOR_MAP
-from app.schemas.truth import DataStatus, MarketQuote, RegimeCode, TradeSignal, VerifiedEvent
+from app.schemas.truth import (
+    DataStatus,
+    FreshnessLabel,
+    MarketQuote,
+    RegimeCode,
+    SourceTier,
+    TradeSignal,
+    VerifiedEvent,
+)
 from app.screener.fundamentals import compute_fundamentals_snapshot
 from app.screener.technicals import compute_technicals
 
@@ -80,7 +88,38 @@ FIELD_ALIASES: dict[str, str] = {
     "zscore": "z_score_20",
     "z_score": "z_score_20",
     "vol_ann": "annualized_vol_pct",
+    "ewma_vol": "ewma_vol_ann_pct",
+    "vol_scale": "vol_scale_factor",
+    "mom_12_1": "mom_12_1_pct",
+    "mom_6_1": "mom_6_1_pct",
+    "frac_diff": "frac_diff_z",
     "drawdown": "max_drawdown_90d_pct",
+    # SEC EDGAR XBRL (Point-in-Time T1)
+    "gross_prof": "novy_marx_gross_prof_pct",
+    "novy_marx": "novy_marx_gross_prof_pct",
+    "piotroski_xbrl": "piotroski_xbrl_score",
+    "accrual_ratio": "accrual_ratio_pct",
+    "asset_growth": "asset_growth_yoy_pct",
+    "share_dilution": "share_dilution_yoy_pct",
+    # PEAD / Earnings Surprise & Analyst Revisions
+    "sue": "sue_score",
+    "eps_surprise": "eps_surprise_pct",
+    "rev_breadth": "eps_rev_breadth_30d",
+    "eps_trend": "eps_trend_30d_pct",
+    "pead": "pead_signal",
+    "days_to_earnings": "days_to_next_earnings",
+    # India NSE Smart Money
+    "delivery": "delivery_pct",
+    "delivery_pct": "delivery_pct",
+    # Phase 2/3 Quantitative Alpha, Empirical Betas & Sizing
+    "alpha_z": "alpha_zscore",
+    "alpha_zscore": "alpha_zscore",
+    "triangulation": "triangulation_score",
+    "kelly_pos": "suggested_position_pct",
+    "oil_beta_emp": "oil_beta_emp",
+    "mkt_beta_emp": "market_beta_emp",
+    "vrp": "vrp_pct",
+    "skew_25d": "skew_25d_pct",
     # Fundamentals
     "market_cap": "market_cap_display",
     "mkt_cap": "market_cap_display",
@@ -162,6 +201,13 @@ FIELD_GLOSSARY: list[dict[str, str]] = [
     {"field": "oi_buildup_quadrant", "label": "OI Buildup", "group": "Options", "tip": "Tracks fresh money entering vs shorts covering using Price × Open Interest."},
     {"field": "oil_beta", "label": "Oil Beta", "group": "World Risk", "tip": "Positive (+0.8) profits when crude spikes; negative (-0.8) gets squeezed by oil."},
     {"field": "conviction", "label": "Conviction", "group": "Signals", "tip": "Deterministic strength score (0-100) from verified facts, options & regime."},
+    {"field": "mom_12_1_pct", "label": "12-1M Mom", "group": "Institutional", "tip": "12-month return skipping the last 21 trading days to dodge short-term reversal."},
+    {"field": "ewma_vol_ann_pct", "label": "EWMA Vol %", "group": "Institutional", "tip": "Fast-reacting RiskMetrics volatility (lambda=0.94) used for dynamic risk sizing."},
+    {"field": "novy_marx_gross_prof_pct", "label": "Gross Prof/Assets", "group": "Institutional", "tip": "Novy-Marx quality factor from audited SEC 10-K XBRL (Gross Profit / Assets)."},
+    {"field": "accrual_ratio_pct", "label": "Accrual Ratio %", "group": "Institutional", "tip": "Sloan earnings quality: lower/negative means profits are backed by real cash."},
+    {"field": "sue_score", "label": "SUE (PEAD)", "group": "Institutional", "tip": "Standardized Unexpected Earnings surprise; >+0.8 drives post-earnings drift."},
+    {"field": "eps_rev_breadth_30d", "label": "Rev Breadth 30D", "group": "Institutional", "tip": "Analyst EPS revisions (Up-Down)/(Up+Down) over 30 days (-1 to +1)."},
+    {"field": "delivery_pct", "label": "NSE Delivery %", "group": "India Smart Money", "tip": "Share of NSE volume taken into Demat (real accumulation vs intraday churn)."},
 ]
 
 
@@ -291,6 +337,31 @@ SCREENER_PRESETS: list[PresetDef] = [
         "oil_beta <= -0.35",
         "Airlines, paints, chemicals & fuel-sensitive businesses squeezed by crude spikes.",
         "Stocks hurt when jet fuel and oil get more expensive.",
+    ),
+    # --- Institutional Alpha Factors (Phase 1) ---
+    PresetDef(
+        "pead_drift",
+        "PEAD / Revision Drift",
+        "MOMENTUM",
+        "pead = POSITIVE_DRIFT OR (sue >= 0.8 AND rev_breadth >= 0)",
+        "Positive earnings surprises paired with upward analyst EPS revision breadth.",
+        "Companies beating profit expectations with analysts raising forecasts.",
+    ),
+    PresetDef(
+        "novy_marx_quality",
+        "XBRL Gross Quality",
+        "QUALITY",
+        "gross_prof >= 20 AND accrual_ratio <= 5",
+        "Audited SEC 10-K Novy-Marx gross profitability >= 20% with cash-backed accruals.",
+        "US businesses with audited high profit efficiency backed by real cash.",
+    ),
+    PresetDef(
+        "india_accumulation",
+        "NSE Delivery Accum.",
+        "WORLD",
+        "market = IN AND delivery_pct >= 50 AND tech_score >= 10",
+        "Indian equities showing >=50% Demat delivery alongside constructive trend.",
+        "Indian stocks where buyers are taking shares home instead of day-trading.",
     ),
 ]
 
@@ -556,9 +627,16 @@ def build_screener_rows(
     shocks_symbols: set[str],
     regime: RegimeCode,
     watchlist_symbols: set[str],
+    edgar_xbrl_map: dict[str, dict[str, Any]] | None = None,
+    earnings_map: dict[str, dict[str, Any]] | None = None,
+    nse_delivery_map: dict[str, dict[str, Any]] | None = None,
+    empirical_betas_map: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Join all BloomLite intelligence engines into unified ScreenerRow dicts."""
-    sig_map = {s.symbol: s for s in signals}
+    xbrl_lookup = edgar_xbrl_map or {}
+    earn_lookup = earnings_map or {}
+    deliv_lookup = nse_delivery_map or {}
+    emp_lookup = empirical_betas_map or {}
     # Benchmark 3M returns for RS computation
     spy_ret_3m = None
     in_ret_3m = None
@@ -569,6 +647,12 @@ def build_screener_rows(
         c = ohlcv_map["^NSEI"]["Close"].dropna()
         in_ret_3m = float((c.iloc[-1] - c.iloc[-64]) / c.iloc[-64] * 100.0)
 
+    verified_events = [
+        event for event in events
+        if event.provenance.status == DataStatus.VERIFIED
+        and event.provenance.source_tier != SourceTier.T4_UNVERIFIED
+        and event.provenance.freshness_label not in (FreshnessLabel.UNKNOWN, FreshnessLabel.SYNTHETIC_FIXTURE)
+    ]
     rows: list[dict[str, Any]] = []
     for q in quotes:
         if q.symbol.startswith("^") or q.symbol.endswith("=F") or q.symbol.endswith("=X"):
@@ -603,8 +687,7 @@ def build_screener_rows(
         )
 
         sec = SECTOR_MAP.get(q.sector)
-        sig = sig_map.get(q.symbol)
-        rel_events = [e for e in events if q.symbol in e.affected_symbols or q.sector in e.affected_sectors]
+        rel_events = [e for e in verified_events if q.symbol in e.affected_symbols or q.sector in e.affected_sectors]
         impacts = [b for e in rel_events for b in e.impacts if b.symbol == q.symbol]
         avg_impact = round(sum(b.p50_pct for b in impacts) / len(impacts), 2) if impacts else 0.0
         best_causal = impacts[0].causal_path if impacts else []
@@ -630,19 +713,16 @@ def build_screener_rows(
             "event_impact_p50_pct": avg_impact,
             "causal_path": best_causal,
             "top_event_headline": top_ev_title,
-            # Signals
-            "disclaimer": sig.disclaimer if sig else "",
-            "signal_action": sig.action.value if sig else "NEUTRAL_WATCH",
-            "conviction": sig.conviction if sig else 0,
-            "invalidation_price": sig.invalidation_price if sig else None,
-            "risk_reward_ratio": sig.risk_reward_ratio if sig else None,
-            "expected_range_pct": list(sig.expected_range_pct) if sig else [0.0, 0.0],
-            "derivatives_playbook": sig.derivatives_playbook if sig else opts.eli10_summary,
             # Options / F&O
             "pcr_oi": opts.pcr_oi,
             "iv_rank": opts.iv_rank,
             "iv_percentile": opts.iv_percentile,
             "atm_iv_pct": opts.atm_iv_pct,
+            "vrp_pct": opts.vrp_pct,
+            "skew_25d_pct": opts.skew_25d_pct,
+            "vanna_regime": opts.vanna_regime,
+            "net_vanna_total": opts.net_vanna_total,
+            "net_charm_total": opts.net_charm_total,
             "max_pain": opts.max_pain,
             "max_pain_dist_pct": opts.max_pain_dist_pct,
             "gamma_flip": opts.gamma_flip,
@@ -658,7 +738,6 @@ def build_screener_rows(
             "options_eli10": opts.eli10_summary,
             # Provenance / Trust (fail-closed visibility)
             "source_tier": q.provenance.source_tier.value,
-            "data_status": sig.data_status.value if sig else q.provenance.status.value,
             "quote_status": q.provenance.status.value,
             "options_freshness": opts.freshness_label.value,
             "freshness_label": q.provenance.freshness_label.value,
@@ -666,6 +745,56 @@ def build_screener_rows(
         }
         row.update(tech)
         row.update(fund)
+
+        # Merge Phase 1 institutional factors (honest None when unavailable)
+        xbrl = xbrl_lookup.get(q.symbol) or {}
+        row.update({
+            "has_xbrl": bool(xbrl.get("has_xbrl", False)),
+            "xbrl_source": xbrl.get("xbrl_source"),
+            "xbrl_source_tier": xbrl.get("xbrl_source_tier"),
+            "xbrl_fy": xbrl.get("xbrl_fy"),
+            "xbrl_filed_date": xbrl.get("xbrl_filed_date"),
+            "novy_marx_gross_prof_pct": xbrl.get("novy_marx_gross_prof_pct"),
+            "gross_margin_pct": xbrl.get("gross_margin_pct"),
+            "gross_margin_yoy_bps": xbrl.get("gross_margin_yoy_bps"),
+            "accrual_ratio_pct": xbrl.get("accrual_ratio_pct"),
+            "cfo_to_assets_pct": xbrl.get("cfo_to_assets_pct"),
+            "asset_growth_yoy_pct": xbrl.get("asset_growth_yoy_pct"),
+            "share_dilution_yoy_pct": xbrl.get("share_dilution_yoy_pct"),
+            "piotroski_xbrl_score": xbrl.get("piotroski_xbrl_score"),
+            "piotroski_xbrl_checks": xbrl.get("piotroski_xbrl_checks", 0),
+        })
+        earn = earn_lookup.get(q.symbol) or {}
+        row.update({
+            "has_earnings_data": bool(earn.get("has_earnings_data", False)),
+            "last_earnings_date": earn.get("last_earnings_date"),
+            "days_since_earnings": earn.get("days_since_earnings"),
+            "in_pead_window": bool(earn.get("in_pead_window", False)),
+            "next_earnings_date": earn.get("next_earnings_date"),
+            "days_to_next_earnings": earn.get("days_to_next_earnings"),
+            "eps_surprise_pct": earn.get("eps_surprise_pct"),
+            "sue_score": earn.get("sue_score"),
+            "eps_rev_up_30d": earn.get("eps_rev_up_30d"),
+            "eps_rev_down_30d": earn.get("eps_rev_down_30d"),
+            "eps_rev_breadth_30d": earn.get("eps_rev_breadth_30d"),
+            "eps_trend_30d_pct": earn.get("eps_trend_30d_pct"),
+            "pead_signal": earn.get("pead_signal", "NO_DATA"),
+        })
+        deliv = deliv_lookup.get(q.symbol) or {}
+        row.update({
+            "delivery_pct": deliv.get("delivery_pct"),
+            "delivery_qty": deliv.get("delivery_qty"),
+            "delivery_date": deliv.get("delivery_date"),
+            "delivery_source": deliv.get("delivery_source"),
+        })
+        emp = emp_lookup.get(q.symbol) or {}
+        row.update({
+            "market_beta_emp": emp.get("market_beta_emp"),
+            "oil_beta_emp": emp.get("oil_beta_emp"),
+            "fx_beta_emp": emp.get("fx_beta_emp"),
+            "vix_beta_emp": emp.get("vix_beta_emp"),
+            "beta_obs": emp.get("beta_obs", 0),
+        })
         rows.append(row)
 
     # Cross-sectional RS Rank (0..99) + finalize Minervini 8-rule score
@@ -681,7 +810,31 @@ def build_screener_rows(
         rows[row_idx]["minervini_score"] = m_full
         rows[row_idx]["minervini_pass"] = m_full >= 7
 
+    attach_signals(rows, signals)
     return rows
+
+
+def attach_signals(rows: list[dict[str, Any]], signals: list[TradeSignal]) -> None:
+    """Join forecasts onto staged features without repeating OHLCV and Greeks calculations."""
+    sig_map = {s.symbol: s for s in signals}
+    for row in rows:
+        sig = sig_map.get(row["symbol"])
+        row.update({
+            "data_status": sig.data_status.value if sig else row["quote_status"],
+            "horizon": sig.horizon if sig else None,
+            "disclaimer": sig.disclaimer if sig else "",
+            "signal_action": sig.action.value if sig else "NEUTRAL_WATCH",
+            "conviction": sig.conviction if sig else 0,
+            "invalidation_price": sig.invalidation_price if sig else None,
+            "risk_reward_ratio": sig.risk_reward_ratio if sig else None,
+            "suggested_position_pct": sig.suggested_position_pct if sig else None,
+            "alpha_zscore": sig.alpha_zscore if sig else None,
+            "triangulation_score": sig.triangulation_score if sig else None,
+            "xvary_pillars": sig.xvary_pillars if sig else None,
+            "kill_criteria": list(sig.kill_criteria) if sig else [],
+            "expected_range_pct": list(sig.expected_range_pct) if sig else [0.0, 0.0],
+            "derivatives_playbook": sig.derivatives_playbook if sig else row["options_eli10"],
+        })
 
 
 def filter_and_sort_screener(
@@ -773,7 +926,10 @@ def export_screener_csv(rows: list[dict[str, Any]]) -> str:
         "rvol", "rsi_14", "adx_14", "ema_stack", "squeeze_on", "minervini_score", "rs_rank",
         "tech_score", "technical_rating", "market_cap_display", "pe_ttm", "roe_pct", "debt_to_equity",
         "fcf_yield_pct", "dividend_yield_pct", "piotroski_score", "quality_score",
-        "pcr_oi", "iv_rank", "oi_buildup_quadrant", "dealer_regime", "oil_beta",
+        "mom_12_1_pct", "ewma_vol_ann_pct", "vol_scale_factor",
+        "novy_marx_gross_prof_pct", "accrual_ratio_pct", "piotroski_xbrl_score",
+        "sue_score", "eps_surprise_pct", "eps_rev_breadth_30d", "pead_signal",
+        "delivery_pct", "pcr_oi", "iv_rank", "oi_buildup_quadrant", "dealer_regime", "oil_beta",
         "signal_action", "conviction", "invalidation_price", "data_status", "freshness_label", "quote_status", "options_freshness", "disclaimer",
     ]
     buf = io.StringIO()

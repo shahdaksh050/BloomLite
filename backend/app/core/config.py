@@ -66,6 +66,14 @@ class Settings(BaseSettings):
     poll_interval_geo_seconds: int = 300
     poll_interval_ipo_seconds: int = 600
 
+    # Rate-limit-safe bulk scanner ("core" | "standard" | "expanded")
+    scanner_tier: str = "standard"
+    scanner_chunk_size: int = 50
+    scanner_stage2_limit: int = 100
+    scanner_stage2_drip_per_cycle: int = 16
+    scanner_min_price_us: float = 5.0
+    scanner_min_price_in: float = 50.0
+
     # Artifacts (rendered chart PNGs for alerts)
     charts_dir: str = "./data/charts"
 

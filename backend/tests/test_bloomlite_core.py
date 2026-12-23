@@ -400,6 +400,40 @@ def test_concurrent_appends_dedup_and_horizon_observations(temp_db):
     assert evaluate_due_predictions({"XOM": 105}) == 0
 
 
+def test_factor_refresh_after_legacy_one_day_signal_is_idempotent(temp_db):
+    from app.db.models import PredictionLedgerRow
+    from app.learning_loop.engine import log_signal_to_ledger
+    from app.services.hub import BloomLiteHub
+    from app.signal_engine.alpha_combiner import compute_universe_alphas
+
+    runtime = BloomLiteHub()
+    quote = _make_quote("SPY", 731.48, 0.5)
+    runtime.quotes = [quote]
+    daily = runtime._rebuild_signals()[0]
+    assert daily.horizon == "1d"
+    # Before horizon separation, this key was shared by 1d and 21d forecasts.
+    old_key = (quote.symbol, quote.provenance.raw_sha256, [], daily.regime, daily.model_version, "VERIFIED")
+    legacy_id = f"sig-{sha256_hex(repr(old_key))[:32]}"
+    log_signal_to_ledger(daily.model_copy(update={"signal_id": legacy_id}))
+
+    runtime.alpha_profiles = compute_universe_alphas([{"symbol": "SPY", "market": "US"}])
+    factor = runtime._rebuild_signals()[0]
+    assert factor.horizon == "21d"
+    log_signal_to_ledger(factor)
+    log_signal_to_ledger(runtime._rebuild_signals()[0])
+    assert factor.signal_id != daily.signal_id
+    shorter = generate_trade_signal(
+        quote=quote, impacts=[], alpha_profile=runtime.alpha_profiles["SPY"], factor_horizon="5d",
+    )
+    assert shorter.signal_id != factor.signal_id
+    with get_session() as db:
+        rows = db.query(PredictionLedgerRow).order_by(PredictionLedgerRow.id).all()
+        assert [(row.prediction_id, row.horizon) for row in rows] == [(legacy_id, "1d"), (factor.signal_id, "21d")]
+    with pytest.raises(ValueError, match="Prediction identifier already used"):
+        log_signal_to_ledger(factor.model_copy(update={"signal_id": legacy_id}))
+    assert verify_ledger_chain_integrity()
+
+
 def test_observations_are_idempotent_and_unknown_items_never_retract(temp_db):
     from app.learning_loop.engine import get_or_init_source_trust
 
@@ -509,7 +543,18 @@ async def test_gemini_budget_includes_retries_and_cache(temp_db, monkeypatch):
             "source_name": "SEC", "source_url": "https://www.sec.gov", "source_tier": SourceTier.T1_REGULATORY,
             "published_at_utc": datetime.now(UTC), "region": "Middle East", "category": "GEOPOLITICS",
         })
+    wire = "Hormuz blockade emergency and military tanker attack."
+    items.insert(0, {
+        **items[0], "source_tier": SourceTier.T3_CORROBORATED_WIRE,
+        "domain": "wire.example", "title": wire, "raw_text": wire, "raw_sha256": sha256_hex(wire),
+        "source_id": "wire", "has_contradiction": False,
+    })
+    # Keep the wire story independent of the six nearly identical SEC entries.
+    items[0]["published_at_utc"] -= timedelta(hours=18)
     for name, value in (
+        ("fetch_nse_fii_dii", {}), ("fetch_nse_delivery_map", {}), ("fetch_nse_live_ipos", []),
+        ("fetch_sebi_rss_notices", [{"title": "Undated notice", "url": "https://www.sebi.gov.in/"}]),
+        ("fetch_edgar_xbrl_batch", {}),
         ("fetch_market_quotes", ([], {}, {})), ("fetch_rss_and_sec_items", items),
         ("fetch_gdelt_middle_east_pulse", []), ("fetch_all_official_telemetry", {}),
     ):
@@ -517,6 +562,11 @@ async def test_gemini_budget_includes_retries_and_cache(temp_db, monkeypatch):
     runtime = BloomLiteHub()
     await runtime.refresh_all()
     assert generate.call_count == 4
+    assert next(e for e in runtime.events if e.provenance.source_id == "sebi_rss").provenance.status == DataStatus.DEGRADED
+    waiting = next(e for e in runtime.events if e.provenance.source_id == "wire")
+    assert waiting.provenance.status == DataStatus.CORROBORATING
+    assert not waiting.summary.verifier_fallback
+    assert all(wire not in call.kwargs["contents"] for call in generate.call_args_list)
     assert all(ev.summary.llm_provider == "deterministic" for ev in runtime.events)
     assert sum(ev.summary.verifier_fallback for ev in runtime.events) == 2
     await runtime.refresh_all()
@@ -605,6 +655,10 @@ async def test_refresh_failure_marks_previous_snapshot_stale(temp_db, monkeypatc
     runtime.quotes = [_make_quote("XOM", 100, 5)]
     runtime.quote_map = {"XOM": runtime.quotes[0]}
     runtime.signals = runtime._rebuild_signals()
+    for name in ("fetch_nse_fii_dii", "fetch_rss_and_sec_items", "fetch_gdelt_middle_east_pulse",
+                 "fetch_all_official_telemetry", "fetch_nse_live_ipos", "fetch_sebi_rss_notices",
+                 "fetch_edgar_xbrl_batch", "fetch_nse_delivery_map"):
+        monkeypatch.setattr("app.services.hub." + name, AsyncMock(return_value=[]))
     monkeypatch.setattr("app.services.hub.fetch_market_quotes", AsyncMock(side_effect=TimeoutError))
     with pytest.raises(TimeoutError):
         await runtime.refresh_all()

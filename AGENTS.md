@@ -30,7 +30,7 @@
 - **Theme:** Matte graphite tonal hierarchy (`#0A0B0D` canvas, `#111317` panels, `#171A20` raised, `#23272F` 1px borders, `#ECEEF1` primary text, `#9AA1AC` secondary, `#646B78` muted). Semantic colors ONLY for numeric P&L/status (`#10B981` emerald, `#E5484D` crimson, `#EAB308` amber). Zero neon pink/purple glows.
 - **Typography:** `Inter` (`400–700`) + `JetBrains Mono` for symbols/hashes/numbers. **Always use `tabular-nums`** on prices, percentages, strikes, OI, dates, and KPIs.
 - **Anti-Slop Rules:** Zero emoji icons (use Lucide SVGs only), `cursor-pointer` on clickable elements, `aria-label` on icon-only buttons, respect `prefers-reduced-motion`, WCAG `>=4.5:1` contrast.
-- **Core Custom Components:** `Globe3D.tsx` (Three.js WebGL wireframe globe + WebGL SVG fallback), `HatchedBandChart.tsx` (SVG diagonal-hatch `p10/p90` corridor), `ScreenerCharts.tsx` (`Sparkline`, `SnowflakeRadar`, `SectorHeatmap`, `ScreenerScatter`), `AppShell.tsx` (single `52px` top bar), `LayeredEventCard.tsx` (`Summary`/`Impact`/`Source` toggle), `Badges.tsx`.
+- **Core Custom Components:** `Globe3D.tsx` (Three.js WebGL wireframe globe + WebGL SVG fallback), `HatchedBandChart.tsx` (SVG diagonal-hatch `p10/p90` corridor), `ScreenerCharts.tsx` (`Sparkline`, `SnowflakeRadar`, `SectorHeatmap`, `ScreenerScatter`), `AppShell.tsx` (single `52px` top bar), `LayeredEventCard.tsx` (`Summary`/`Impact`/`Source` toggle), `Badges.tsx`, `ExposureComparison.tsx` (event paths, stock ranges and session moves), `MarketContext.tsx` (regime and flows), `SignalResearch.tsx` (signals and stock detail).
 
 ## 4. Exact Architecture Map
 ```text
@@ -46,25 +46,33 @@ d:\BloomLite\
 │   ├── app/db/models.py                          # SQLAlchemy 2.0 + immutable triggers
 │   ├── app/adapters/live_feeds.py                # yfinance daily bars, SEC EDGAR 8-K/S-1, BBC/AJ/Guardian/ET/CNBC, GDELT
 │   ├── app/adapters/option_chains.py             # Live US yfinance option chains (15m cache, IV cleanup, real Vol/OI)
-│   ├── app/adapters/india_feeds.py               # Live NSE India IPOs (QIB/NII/Retail), SEBI RSS & NSE option-chain-v3
+│   ├── app/adapters/india_feeds.py               # Live NSE India IPOs, SEBI RSS, option-chain-v3, FII/DII & Bhavcopy Delivery %
+│   ├── app/adapters/edgar_xbrl.py                # Point-in-time SEC EDGAR XBRL (Novy-Marx GP/A, Accruals, CMA, YoY Piotroski)
+│   ├── app/adapters/earnings_adapter.py          # Free yfinance PEAD/SUE, 30D EPS revision breadth & next-earnings blackout
 │   ├── app/adapters/realtime_ws.py               # $0/mo US WS tick hub (Finnhub/Alpaca) + India slots + <10s freshness gate
-│   ├── app/adapters/official_apis.py             # FRED (DGS10/DFF/T10YIE/DTWEXBGS), EIA (RBRTE/RWTC/WCESTUS1), NASA FIRMS (VIIRS_NOAA20_NRT)
+│   ├── app/adapters/official_apis.py             # FRED (1–3 month curve, DGS10/DFF/T10YIE/DTWEXBGS), EIA, NASA FIRMS
 │   ├── app/truth_engine/                         # verifier.py (firewall) + llm_router.py (Gemini + fallback)
-│   ├── app/impact_engine/knowledge_graph.py      # 5 chokepoints, 12 sectors, 49 symbols, 2-hop p10/p50/p90
+│   ├── app/impact_engine/                        # knowledge_graph.py (5 chokepoints, 12 sectors) + empirical_betas.py (shrunk OLS ripples)
 │   ├── app/shock_engine/                         # detector.py + chart_snap.py (matplotlib PNG)
 │   ├── app/ipo_engine/stress.py                  # Live peer/VIX/oil stress + quarantined Tier-4 GMP
-│   ├── app/derivatives/options_engine.py         # BSM Greeks, Max Pain, Gamma Flip, GEX, PCR, IVR/IVP, OI Buildup, Basis
-│   ├── app/screener/                             # technicals.py (1Y OHLCV), fundamentals.py (Snowflake/Piotroski/Pros-Cons), engine.py (safe AST DSL + 14 presets + CSV)
-│   ├── app/signal_engine/recommender.py          # Deterministic actionable signals + fail-closed gates
-│   ├── app/learning_loop/engine.py               # Hash-chained ledger, auto evaluator, Bayes trust, gate
+│   ├── app/derivatives/options_engine.py         # BSM Greeks (incl. Vanna/Charm), Skew 25Δ, VRP, Max Pain, Gamma Flip, GEX, PCR, IVR/IVP
+│   ├── app/screener/                             # technicals.py (12-1M, EWMA vol, frac-diff), fundamentals.py, engine.py (safe AST DSL + 17 presets)
+│   ├── app/signal_engine/                        # regime_hmm.py, alpha_combiner.py (orth IC + XVARY), recommender.py (Kelly + Triple-Barrier)
+│   ├── app/learning_loop/                        # engine.py (hash-chained ledger, Bayes trust), quant_validation.py (ASACI/CPCV/DSR), train_recursive.py
 │   ├── app/alerts/dispatcher.py                  # Cooldown-deduped Discord (+PNG) & SMTP email
 │   ├── app/services/hub.py & app/main.py         # Runtime orchestrator, REST API, /ws/live
-│   └── tests/                                    # 46 core, screener, P1 live-data & audit regression cases
+│   ├── app/impact_engine/replay.py               # Point-in-time macro comparisons and crisis replay
+│   ├── app/derivatives/research.py               # Rate curve, observed skew history and expiry payoff
+│   ├── app/screener/catalysts.py                 # Published calendar snapshot and domestic hedge pairs
+│   ├── app/portfolio/                            # Paper trades, entry theses, factor exposures
+│   └── tests/                                    # Regression coverage including test_accuracy_roadmap.py
 └── frontend/                                     # Next.js 15.5.12, React 19, Tailwind v4, Recharts 3.11, Three.js, Playwright
-    └── src/app/                                  # /, /screener, /gods-eye, /signals, /ipos, /derivatives, /stock/[symbol], /calibration
+    └── src/app/                                  # /, /screener, /gods-eye, /signals, /ipos, /derivatives, /stock/[symbol], /calibration, /portfolio
 ```
 
-Current feed boundaries and calibration rules are recorded in [ADR-007](.agent/DECISIONS.md#adr-007-observed-data-and-prospective-calibration). The IPO catalog and default option chains are labeled fixtures. The broker settings are integration slots.
+Current feed boundaries and calibration rules are recorded in [ADR-007](.agent/DECISIONS.md#adr-007-observed-data-and-prospective-calibration). The institutional alpha stack, 5Y offline training results (`H=21d` vs `H=5d`), and locked priorities are in [ADR-008](.agent/DECISIONS.md#adr-008-institutional-alpha-stack-horizon-separation--offline-pretraining-v05) and the ROI Roadmap in [STATUS.md](STATUS.md). Use `.\scripts\train_recursive.ps1 -Horizon 21 -Period 5y` for the 21-day artifact. The default horizon is 5 days. `-OfflineSynthetic` writes a separate fixture. Keep fallback IPOs and modeled chains labeled as fixtures. Tier 1 is complete within the 49-symbol scope.
+
+ADR-010 permits a wider scanner pool alongside the 49-symbol graph. ADR-011 records the v1.1 research work, entry-time beta and cost snapshots, session scoring and shared Löwdin transform. Keep the published calendar snapshot dated and the skew percentile unavailable until 20 eligible prior sessions have accumulated.
 
 ## 5. Verification Commands
 ```powershell

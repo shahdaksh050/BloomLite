@@ -13,6 +13,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     create_engine,
     event,
     text,
@@ -157,6 +158,134 @@ class WatchlistRow(Base):
     added_at_utc: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False
     )
+
+
+class ProviderCacheRow(Base):
+    """Persistent L2 disk cache for free API payloads (prevents re-hammering on restart)."""
+
+    __tablename__ = "provider_cache"
+    __table_args__ = (UniqueConstraint("provider", "symbol", "data_type", name="uq_provider_symbol_type"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    provider: Mapped[str] = mapped_column(String(40), index=True, nullable=False)
+    symbol: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    data_type: Mapped[str] = mapped_column(String(40), index=True, nullable=False)
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="OK", nullable=False)
+    fetched_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
+
+
+class UniverseSymbolRow(Base):
+    """Managed equity scanner universe (Core 49 + NIFTY 50/500 + S&P 100/500)."""
+
+    __tablename__ = "universe_symbols"
+
+    symbol: Mapped[str] = mapped_column(String(32), primary_key=True)
+    company_name: Mapped[str] = mapped_column(String(140), nullable=False)
+    market: Mapped[str] = mapped_column(String(8), index=True, nullable=False)
+    sector: Mapped[str] = mapped_column(String(64), default="OTHER", nullable=False)
+    index_tag: Mapped[str] = mapped_column(String(32), default="CORE", nullable=False)
+    adv_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    updated_at_utc: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False
+    )
+
+
+class ScanSnapshotRow(Base):
+    """Latest precomputed 3-stage screener snapshot per (as_of_date, symbol)."""
+
+    __tablename__ = "scan_snapshots"
+    __table_args__ = (UniqueConstraint("as_of_date", "symbol", name="uq_scan_date_symbol"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    as_of_date: Mapped[str] = mapped_column(String(16), index=True, nullable=False)
+    symbol: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    market: Mapped[str] = mapped_column(String(8), index=True, nullable=False)
+    stage: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    rank_score: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    pass_reason: Mapped[str] = mapped_column(String(160), default="", nullable=False)
+    metrics_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+
+
+class PortfolioSettingsRow(Base):
+    """Single-row personal paper-portfolio capital & risk guardrail settings."""
+
+    __tablename__ = "portfolio_settings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    base_currency: Mapped[str] = mapped_column(String(8), default="INR", nullable=False)
+    starting_capital_inr: Mapped[float] = mapped_column(Float, default=500000.0, nullable=False)
+    starting_capital_usd: Mapped[float] = mapped_column(Float, default=10000.0, nullable=False)
+    max_risk_per_trade_pct: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
+    max_portfolio_heat_pct: Mapped[float] = mapped_column(Float, default=6.0, nullable=False)
+    max_sector_weight_pct: Mapped[float] = mapped_column(Float, default=30.0, nullable=False)
+    max_single_position_pct: Mapped[float] = mapped_column(Float, default=15.0, nullable=False)
+    updated_at_utc: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False
+    )
+
+
+class PaperPositionRow(Base):
+    """Open & closed paper trades with immutable entry reference, stop/target & estimated fees."""
+
+    __tablename__ = "paper_positions"
+
+    position_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    symbol: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    company_name: Mapped[str] = mapped_column(String(140), default="", nullable=False)
+    sector: Mapped[str] = mapped_column(String(64), default="OTHER", nullable=False)
+    market: Mapped[str] = mapped_column(String(8), index=True, nullable=False)
+    side: Mapped[str] = mapped_column(String(8), default="LONG", nullable=False)
+    qty: Mapped[float] = mapped_column(Float, nullable=False)
+    avg_entry: Mapped[float] = mapped_column(Float, nullable=False)
+    stop_price: Mapped[float] = mapped_column(Float, nullable=False)
+    target_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    status: Mapped[str] = mapped_column(String(16), index=True, default="OPEN", nullable=False)
+    opened_at_utc: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False
+    )
+    exit_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    closed_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    est_fees_paid: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    realized_pnl: Mapped[float | None] = mapped_column(Float, nullable=True)
+    signal_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    notes: Mapped[str] = mapped_column(Text, default="", nullable=False)
+
+
+class PaperThesisRow(Base):
+    """Optional entry review, retained separately from editable paper positions."""
+
+    __tablename__ = "paper_theses"
+    position_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    premise: Mapped[str] = mapped_column(Text)
+    failure_case: Mapped[str] = mapped_column(Text)
+    risk_checked: Mapped[bool] = mapped_column(Boolean)
+    catalysts_checked: Mapped[bool] = mapped_column(Boolean)
+
+
+class DailySkewRow(Base):
+    __tablename__ = "daily_option_skew"
+    symbol: Mapped[str] = mapped_column(String(32), primary_key=True)
+    session_date: Mapped[str] = mapped_column(String(10), primary_key=True)
+    tenor: Mapped[int] = mapped_column(Integer, primary_key=True)
+    expiry: Mapped[str] = mapped_column(String(10))
+    skew: Mapped[float] = mapped_column(Float)
+
+
+class PortfolioEquityPointRow(Base):
+    """Daily paper-equity snapshot per market for tracking vs NIFTY 50 / S&P 500."""
+
+    __tablename__ = "portfolio_equity_points"
+    __table_args__ = (UniqueConstraint("as_of_date", "market", name="uq_equity_date_market"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    as_of_date: Mapped[str] = mapped_column(String(16), index=True, nullable=False)
+    market: Mapped[str] = mapped_column(String(8), index=True, nullable=False)
+    equity_value: Mapped[float] = mapped_column(Float, nullable=False)
+    cash_value: Mapped[float] = mapped_column(Float, nullable=False)
+    benchmark_value: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 
 _engine = None
