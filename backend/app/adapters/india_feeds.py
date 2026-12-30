@@ -296,6 +296,10 @@ async def fetch_sebi_rss_notices(
 
     try:
         body, _ = await safe_fetch_bytes("https://www.sebi.gov.in/sebirss.xml", timeout=10.0, headers=_NSE_HEADERS)
+        # Block DTD/ENTITY declarations before stdlib XML parsing (prevents entity-expansion DoS).
+        low_head = body.lower()
+        if b"<!doctype" in low_head or b"<!entity" in low_head:
+            raise ValueError("Rejected XML containing DTD/ENTITY declaration")
         root = ET.fromstring(body)
         items: list[dict[str, Any]] = []
         for it in root.findall(".//item")[:max_items]:

@@ -585,7 +585,7 @@ async def test_discord_multipart_and_smtp_png(temp_db, monkeypatch, tmp_path):
 
     settings = get_settings()
     for field, value in (
-        ("discord_webhook_url", "https://example.org/mock"), ("smtp_host", "mail.example.org"),
+        ("discord_webhook_url", "https://discord.com/api/webhooks/12345/mock"), ("smtp_host", "mail.example.org"),
         ("smtp_user", ""), ("smtp_from", "from@example.org"), ("smtp_to", "to@example.org"),
     ):
         monkeypatch.setattr(settings, field, value)

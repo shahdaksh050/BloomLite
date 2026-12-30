@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useState } from "react";
+import { safeExternalUrl } from "@/lib/safeUrl";
 import { ArrowUpRight } from "lucide-react";
 import type { VerifiedEvent } from "@/lib/api";
 import { TrustBadge } from "./Badges";
@@ -88,9 +89,9 @@ export function LayeredEventCard({ event, onCompare }: { event: VerifiedEvent; o
             verifier: {event.summary.llm_provider} · passed={String(event.summary.verifier_passed)} · {event.latency_ms}ms
           </div>
           <a
-            href={event.provenance.source_url}
+            href={safeExternalUrl(event.provenance.source_url)}
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
             className="inline-flex items-center gap-1 text-[#eceef1] hover:underline font-sans pt-0.5"
           >
             Open source <ArrowUpRight className="h-3 w-3" />

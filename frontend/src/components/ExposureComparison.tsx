@@ -5,6 +5,7 @@ import { useState } from "react";
 import { ArrowUpRight, ChevronDown, Search } from "lucide-react";
 import type { Exposure, ImpactBand, VerifiedEvent } from "@/lib/api";
 import { TrustBadge } from "./Badges";
+import { safeExternalUrl } from "@/lib/safeUrl";
 
 export type Moves = Record<string, {
   change_pct: number | null;
@@ -84,7 +85,7 @@ export function ExposureComparison({ event, moves, initialSymbol }: {event: Veri
         <div className="flex flex-wrap gap-2 items-center text-[11px]">
           {simulation ? <span className="text-[#f5ca62] font-mono">SYNTHETIC_FIXTURE · Scenario only</span> : <>
             <TrustBadge provenance={p} />
-            <a className="inline-flex items-center gap-1 hover:underline" href={p.source_url} target="_blank" rel="noreferrer">
+            <a className="inline-flex items-center gap-1 hover:underline" href={safeExternalUrl(p.source_url)} target="_blank" rel="noopener noreferrer">
               {p.source_name} <ArrowUpRight size={12} />
             </a>
             <time dateTime={p.published_at_utc}>{new Date(p.published_at_utc).toLocaleString()}</time>

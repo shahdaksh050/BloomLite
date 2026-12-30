@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 import math
 import re
 import statistics
+import time as _time
 import uuid
 from contextlib import asynccontextmanager, suppress
 from datetime import date, datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -67,6 +70,7 @@ from app.screener.engine import (
 from app.screener.internals import compute_market_internals
 from app.screener.universe_loader import get_scanner_universe
 from app.services.hub import hub
+from app.services.master_analysis import build_master_analysis
 from app.shock_engine.chart_snap import render_shock_chart
 
 
@@ -115,17 +119,48 @@ app.add_middleware(
 )
 
 
+_ALLOWED_HOSTS: set[str] = {"127.0.0.1", "localhost", "::1", "testserver", "backend"}
+for _u in (*settings.cors_origin_list, settings.bloomlite_public_url):
+    _h = (urlparse(_u).hostname or "").lower()
+    if _h:
+        _ALLOWED_HOSTS.add(_h)
+
+_MUTATION_LAST_CALL: dict[str, float] = {}
+
+
+def _check_host_allowed(host_header: str | None) -> bool:
+    if not host_header:
+        return True
+    raw = host_header.strip().lower()
+    host = raw[1:].split("]", 1)[0] if raw.startswith("[") else raw.split(":", 1)[0]
+    return host in _ALLOWED_HOSTS
+
+
+def _check_api_token(header_val: str | None) -> bool:
+    expected = settings.bloomlite_api_token.strip()
+    if not expected:
+        return True
+    return bool(header_val) and hmac.compare_digest(header_val.strip(), expected)
+
+
 @app.middleware("http")
 async def api_guard(request: Request, call_next):
-    import time as _time
-
+    if not _check_host_allowed(request.headers.get("host")):
+        return JSONResponse({"detail": "Host header is not allowed"}, status_code=403)
     origin = request.headers.get("origin")
-    if request.method in {"POST", "PUT", "PATCH", "DELETE"} and origin and origin not in settings.cors_origin_list:
-        return JSONResponse({"detail": "Origin is not allowed"}, status_code=403)
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        if origin and origin not in settings.cors_origin_list:
+            return JSONResponse({"detail": "Origin is not allowed"}, status_code=403)
+        if not _check_api_token(request.headers.get("x-bloomlite-token")):
+            return JSONResponse({"detail": "Missing or invalid API token"}, status_code=401)
     if request.method == "GET" and request.url.path.startswith("/api/"):
         hub.expire_snapshot()
     t0 = _time.perf_counter()
     response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
     if request.url.path.startswith("/api/") or request.url.path == "/metrics":
         telemetry.record_request(request.method, request.url.path, response.status_code, _time.perf_counter() - t0)
     return response
@@ -168,8 +203,17 @@ def scanner_status(market: str = Query("ALL"), limit: int = Query(120, ge=1, le=
     return {"tier": cfg.scanner_tier, "universe_size": len(uni), **snap}
 
 
+def _enforce_cooldown(key: str, min_seconds: float) -> None:
+    now = _time.monotonic()
+    last = _MUTATION_LAST_CALL.get(key, -float("inf"))
+    if now - last < min_seconds:
+        raise HTTPException(status_code=429, detail=f"Rate limited — wait {int(min_seconds - (now - last)) + 1}s")
+    _MUTATION_LAST_CALL[key] = now
+
+
 @app.post("/api/scanner/run")
 async def scanner_run(tier: str | None = Query(None)) -> dict:
+    _enforce_cooldown("scanner_run", 15.0)
     return await asyncio.to_thread(run_bulk_scan, tier=tier)
 
 
@@ -801,6 +845,16 @@ def signals(market: str | None = Query(None), action: str | None = Query(None)) 
     return [s.model_dump(mode="json") for s in rows]
 
 
+@app.get("/api/master-analysis/{symbol}")
+async def master_analysis(symbol: str) -> dict:
+    try:
+        return await build_master_analysis(hub, symbol)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @app.get("/api/stocks/{symbol}")
 def stock_detail(symbol: str) -> dict:
     q = hub.quote_map.get(symbol)
@@ -1047,6 +1101,7 @@ def alerts() -> list[dict]:
 
 @app.post("/api/alerts/test")
 async def test_alert(symbol: str = Query("NVDA")) -> dict:
+    _enforce_cooldown("alerts_test", 10.0)
     q = hub.quote_map.get(symbol)
     if not q:
         raise HTTPException(status_code=404, detail="No quotes loaded")
@@ -1095,7 +1150,10 @@ async def refresh() -> dict:
 @app.websocket("/ws/live")
 async def ws_live(websocket: WebSocket) -> None:
     origin = websocket.headers.get("origin")
-    if origin and origin not in settings.cors_origin_list:
+    if not _check_host_allowed(websocket.headers.get("host")) or (origin and origin not in settings.cors_origin_list):
+        await websocket.close(code=1008)
+        return
+    if not _check_api_token(websocket.headers.get("x-bloomlite-token") or websocket.query_params.get("token")):
         await websocket.close(code=1008)
         return
     await websocket.accept()

@@ -36,6 +36,7 @@ interface PaletteItem {
 
 const ROUTES: { href: string; label: string; key: string; desc: string }[] = [
   { href: "/", label: "Overview", key: "G O", desc: "Morning brief, Today's Playbook & 3D map" },
+  { href: "/analyze", label: "Master Analysis", key: "G A", desc: "Type any ticker for one master conviction & trade plan" },
   { href: "/screener", label: "Screener", key: "G S", desc: "Filter stocks with 17 presets & custom formulas" },
   { href: "/gods-eye", label: "Geopolitics", key: "G G", desc: "3D chokepoint globe & route-exposed stock comparison" },
   { href: "/signals", label: "Signals", key: "G I", desc: "Research signals, stops, counter-cases & R:R" },
@@ -146,6 +147,7 @@ export function CommandPalette({
         gPendingRef.current = 0;
         const map: Record<string, string> = {
           o: "/",
+          a: "/analyze",
           s: "/screener",
           g: "/gods-eye",
           i: "/signals",
@@ -165,7 +167,27 @@ export function CommandPalette({
   }, [open, showHelp, onOpenChange, onRefresh, router]);
 
   const items = useMemo<PaletteItem[]>(() => {
+    const trimmed = query.trim();
+    const customAction: PaletteItem[] =
+      trimmed && /^[A-Za-z0-9.\-^=]{1,20}$/.test(trimmed)
+        ? [
+            {
+              id: "act-analyze-custom",
+              group: "Actions",
+              title: `Analyze ${trimmed.toUpperCase()}`,
+              subtitle: "Master Analysis — full arsenal & single conviction for any ticker",
+              badge: "MASTER",
+              badgeTone: "bull",
+              keywords: trimmed.toLowerCase(),
+              run: () => {
+                onOpenChange(false);
+                router.push(`/analyze?symbol=${encodeURIComponent(trimmed.toUpperCase())}`);
+              },
+            },
+          ]
+        : [];
     const actions: PaletteItem[] = [
+      ...customAction,
       {
         id: "act-refresh",
         group: "Actions",

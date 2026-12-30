@@ -33,13 +33,13 @@ export function SignalResearch({ signal: s }: { signal: TradeSignal }) {
     <div className="space-y-4 text-xs text-[#abb2bd] tabular-nums">
       <dl className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-x-3 gap-y-4">
         {[
-          ["Quarter-Kelly size", allocation(s)],
-          [s.active_vectors == null ? "Factor agreement" : "Agreement · " + s.active_vectors + "/5 active", agreement(s)],
+          ["Suggested Size", allocation(s)],
+          [s.active_vectors == null ? "Signal Agreement" : "Agreement · " + s.active_vectors + "/5 signals", agreement(s)],
           ...(directional ? [
-          ["Entry zone", `${price(s.entry_zone_low)} – ${price(s.entry_zone_high)}`],
-          ["Invalidation", price(s.invalidation_price)],
-          ["Target band", `${price(s.target_band_low)} – ${price(s.target_band_high)}`],
-          ["Net reward / risk", s.risk_reward_ratio == null ? "—" : `${s.risk_reward_ratio.toFixed(2)} : 1`],
+          ["Buy / Entry Zone", `${price(s.entry_zone_low)} – ${price(s.entry_zone_high)}`],
+          ["Stop-Loss (Exit if wrong)", price(s.invalidation_price)],
+          ["Profit Target", `${price(s.target_band_low)} – ${price(s.target_band_high)}`],
+          ["Reward vs. Risk", s.risk_reward_ratio == null ? "—" : `${s.risk_reward_ratio.toFixed(2)} : 1`],
           ] : [
             ["Horizon", s.horizon],
             ["Median return", s.median_return_pct == null ? "—" : s.median_return_pct.toFixed(2) + "%"],
@@ -54,7 +54,7 @@ export function SignalResearch({ signal: s }: { signal: TradeSignal }) {
       </dl>
       <div className="grid gap-5 md:grid-cols-[1fr_1.45fr_1.15fr] pt-3 border-t border-[#272b34] leading-5">
         <div>
-          <h3 className="text-[#eceef1] font-semibold mb-2">XVARY pillars <span className="font-normal text-[#9aa1ac]">/ 100</span></h3>
+          <h3 className="text-[#eceef1] font-semibold mb-2">4-Axis Health Score <span className="font-normal text-[#9aa1ac]">/ 100</span></h3>
           {pillars.map(([key, name]) => {
             const score = s.xvary_pillars?.[key];
             return <div key={key} className="grid grid-cols-[7rem_1fr_2rem] items-center gap-2 py-0.5">
@@ -70,10 +70,10 @@ export function SignalResearch({ signal: s }: { signal: TradeSignal }) {
         <div>
           <h3 className="text-[#eceef1] font-semibold mb-2">Research thesis</h3>
           {thesis.map(t => <p key={t}>{t}</p>)}
-          {s.adversarial_case && <><h3 className="font-semibold text-[#eceef1] mt-2">Countercase</h3><p>{s.adversarial_case}</p></>}
+          {s.adversarial_case && <><h3 className="font-semibold text-[#eceef1] mt-2">What could go wrong</h3><p>{s.adversarial_case}</p></>}
         </div>
         <div>
-          <h3 className="text-[#eceef1] font-semibold mb-2">When to reassess</h3>
+          <h3 className="text-[#eceef1] font-semibold mb-2">When to re-check</h3>
           <ul className="list-disc pl-4 space-y-1">{(s.kill_criteria?.length ? s.kill_criteria : s.key_risks).map(t => <li key={t}>{t}</li>)}</ul>
         </div>
       </div>

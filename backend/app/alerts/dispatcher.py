@@ -9,6 +9,7 @@ import ssl
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
+from urllib.parse import urlparse
 
 import httpx
 from sqlalchemy import and_, desc, or_, select
@@ -54,6 +55,18 @@ def _log_alert(dedupe_key: str, channel: str, severity: str, title: str, status:
         db.commit()
 
 
+_DISCORD_WEBHOOK_HOSTS = {"discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com"}
+
+
+def _validate_discord_webhook(url: str) -> str:
+    validated = validate_external_url(url)
+    parsed = urlparse(validated)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme.lower() != "https" or host not in _DISCORD_WEBHOOK_HOSTS or not parsed.path.startswith("/api/webhooks/"):
+        raise ValueError("Invalid Discord webhook URL")
+    return validated
+
+
 async def send_discord_alert(
     *,
     dedupe_key: str,
@@ -87,8 +100,8 @@ async def send_discord_alert(
     if reservation is None:
         return {"channel": "DISCORD", "status": "COOLDOWN"}
     try:
-        await asyncio.to_thread(validate_external_url, webhook)
-        async with httpx.AsyncClient(timeout=12.0, trust_env=False) as client:
+        await asyncio.to_thread(_validate_discord_webhook, webhook)
+        async with httpx.AsyncClient(timeout=12.0, follow_redirects=False, trust_env=False) as client:
             if chart_path and chart_path.exists():
                 files = {"files[0]": (chart_path.name, chart_path.read_bytes(), "image/png")}
                 data = {"payload_json": json.dumps({"embeds": [embed]})}
@@ -121,8 +134,9 @@ def send_email_alert(
     if reservation is None:
         return {"channel": "EMAIL", "status": "COOLDOWN"}
     try:
+        safe_subject = subject.replace("\r", " ").replace("\n", " ").strip()[:240]
         msg = EmailMessage()
-        msg["Subject"] = f"[BloomLite {severity}] {subject}"
+        msg["Subject"] = f"[BloomLite {severity}] {safe_subject}"
         msg["From"] = cfg.smtp_from or cfg.smtp_user
         msg["To"] = cfg.smtp_to
         msg.set_content(f"{body_text}\n\n---\nPersonal Research Signal — Not SEBI/SEC Registered Advice")

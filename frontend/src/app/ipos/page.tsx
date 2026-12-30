@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { useFeed } from "@/lib/useFeed";
+import { safeExternalUrl } from "@/lib/safeUrl";
 import { AlertTriangle, ArrowUpRight } from "lucide-react";
 import { type OpenIPO } from "@/lib/api";
 
@@ -83,7 +84,7 @@ export default function IPOsPage() {
 
               <div className="flex items-center justify-between text-[11px] text-[#929ba9] tabular-nums">
                 <span>{ipo.open_date} → {ipo.close_date} (List {ipo.listing_date})</span>
-                <a href={ipo.filing_url} target="_blank" rel="noreferrer" className="text-[#eceef1] hover:underline inline-flex items-center gap-0.5">
+                <a href={safeExternalUrl(ipo.filing_url)} target="_blank" rel="noopener noreferrer" className="text-[#eceef1] hover:underline inline-flex items-center gap-0.5">
                   Regulator portal <ArrowUpRight className="h-3 w-3" />
                 </a>
               </div>

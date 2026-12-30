@@ -77,6 +77,16 @@ def _pick_expiry(expirations: tuple[str, ...], preferred_days: int = 14) -> tupl
     return best_exp, best_dte
 
 
+def get_cached_option_chain(symbol: str, *, preferred_days: int = 14) -> dict[str, Any] | None:
+    """Zero-network lookup returning a fresh cached US option chain if already fetched."""
+    if not symbol:
+        return None
+    cached = _CHAIN_CACHE.get(f"{symbol}:{preferred_days}")
+    if cached and (time.monotonic() - cached[0]) < _CHAIN_TTL_SECONDS:
+        return cached[1]
+    return None
+
+
 def fetch_live_option_chain(
     symbol: str,
     spot_price: float,

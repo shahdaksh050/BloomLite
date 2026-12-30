@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import islice, pairwise
-from typing import Literal
+from typing import Any, Literal
 
 import networkx as nx
 
@@ -274,6 +274,7 @@ def score_event_impacts(
     model_version: str = "exposure-v2",
     max_results: int = 12,
     elasticity_overrides: dict[str, float] | None = None,
+    empirical_betas: dict[str, dict[str, Any]] | None = None,
 ) -> list[ImpactBand]:
     """
     Propagate a verified event across the temporal exposure graph (up to 3 hops:
@@ -346,6 +347,18 @@ def score_event_impacts(
             continue
         meta = ASSET_MAP[sym]
         cal = (elasticity_overrides or {}).get(meta.sector, 1.0)
+        # Blend gently toward observed empirical oil beta when oil drives the shock and fit is reliable
+        if empirical_betas and "BRENT_CRUDE" in channels and sym in empirical_betas:
+            eb = empirical_betas[sym]
+            n_obs = int(eb.get("beta_obs") or 0)
+            oil_r2 = float(eb.get("oil_r2") or 0.0)
+            oil_emp = eb.get("oil_beta_emp")
+            if n_obs >= 40 and oil_r2 >= 0.08 and isinstance(oil_emp, (int, float)):
+                # Only adjust magnitude modestly within [0.55, 1.45] to preserve structural sign safety
+                prior_oil = abs(SECTOR_MAP[meta.sector].oil_beta) if meta.sector in SECTOR_MAP else 0.0
+                if prior_oil > 0.15 and (raw_s * float(oil_emp)) > 0:
+                    ratio = max(0.55, min(1.45, abs(float(oil_emp)) / prior_oil))
+                    cal *= 0.65 + 0.35 * ratio
         p50 = max(-18.0, min(18.0, raw_s * base_amp * cal))
         spread = (1.35 + abs(p50) * 0.38) * reg_mult
         p10 = round(p50 - spread, 2)

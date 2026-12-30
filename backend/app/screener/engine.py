@@ -920,6 +920,13 @@ def filter_and_sort_screener(
     return matched, effective_query, error
 
 
+def _csv_safe_cell(val: Any) -> Any:
+    """Neutralize CSV formula injection (CWE-1236) for untrusted string values."""
+    if isinstance(val, str) and val and val[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{val}"
+    return val
+
+
 def export_screener_csv(rows: list[dict[str, Any]]) -> str:
     cols = [
         "symbol", "name", "market", "sector", "price", "perf_1d_pct", "perf_1m_pct", "perf_3m_pct",
@@ -936,5 +943,5 @@ def export_screener_csv(rows: list[dict[str, Any]]) -> str:
     writer = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
     writer.writeheader()
     for r in rows:
-        writer.writerow(r)
+        writer.writerow({k: _csv_safe_cell(r.get(k)) for k in cols})
     return buf.getvalue()

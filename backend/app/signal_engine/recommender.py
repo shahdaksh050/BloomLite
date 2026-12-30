@@ -155,8 +155,9 @@ def generate_trade_signal(
             h_scale = math.sqrt(HORIZON_DAYS.get(horizon, 21) / 5.0)
             p50 = round(float(alpha_profile.expected_factor_ret_5d_pct) * h_scale, 2)
             base_half = max(1.8, (p90 - p10) * 0.5 * h_scale)
-            s_lo = float(scale_lo_override) if horizon == "21d" and scale_lo_override is not None else 1.0
-            s_hi = float(scale_hi_override) if horizon == "21d" and scale_hi_override is not None else 1.0
+            # Never shrink the downside crash tail below 1.0x solely from a bull-market calibration window.
+            s_lo = max(1.0, float(scale_lo_override)) if horizon == "21d" and scale_lo_override is not None else 1.0
+            s_hi = max(0.75, float(scale_hi_override)) if horizon == "21d" and scale_hi_override is not None else 1.0
             p10 = round(p50 - base_half * s_lo, 2)
             p90 = round(p50 + base_half * s_hi, 2)
             drivers.insert(0, alpha_profile.variant_perception)

@@ -146,8 +146,10 @@ def test_single_factor_watch_and_horizon_specific_calibration():
     assert watch.entry_zone_low is watch.invalidation_price is watch.target_band_high is watch.risk_reward_ratio is None
     assert watch.suggested_position_pct == 0
     assert watch.signal_id == forecast("21d", 1).signal_id
-    assert watch.signal_id != forecast("21d", 0.85).signal_id
-    assert forecast("5d", 1).signal_id == forecast("5d", 0.85).signal_id
+    # Downside crash-tail floor clamps bull-skewed scale_lo < 1.0 to 1.0; > 1.0 widens the band.
+    assert watch.signal_id == forecast("21d", 0.85).signal_id
+    assert watch.signal_id != forecast("21d", 1.25).signal_id
+    assert forecast("5d", 1).signal_id == forecast("5d", 1.25).signal_id
 
 
 async def test_failed_feed_cancels_slow_siblings():

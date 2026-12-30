@@ -476,32 +476,51 @@ def evaluate_champion_challenger_gate(
     alpha_p: float = 0.05,
     n_bootstrap: int = 1000,
     seed: int = 42,
+    cluster_ids: list[Any] | None = None,
 ) -> dict:
     """
     Promote Challenger ONLY if:
     1. Out-of-sample count >= min_samples
     2. Lower mean loss than Champion
-    3. Paired bootstrap p-value < alpha_p
+    3. Paired bootstrap p-value < alpha_p (date-clustered block bootstrap when `cluster_ids` provided
+       so cross-sectional correlations on the same rebalance date cannot artificially deflate p-values)
     4. Empirical 80% interval coverage lies in [0.72, 0.88]
     """
     if (
         min_samples < 1 or n_bootstrap < 1 or len(champion_losses) < min_samples
         or len(champion_losses) != len(challenger_losses)
+        or (cluster_ids is not None and len(cluster_ids) != len(champion_losses))
         or not all(math.isfinite(x) for x in (*champion_losses, *challenger_losses, challenger_coverage_80))
     ):
-        return {"promote": False, "status": "COLLECTING_DATA", "p_value": 1.0, "improvement": 0.0}
+        return {
+            "promote": False, "status": "COLLECTING_DATA", "p_value": 1.0,
+            "improvement": 0.0, "effective_clusters": 0,
+        }
 
     champ = np.array(champion_losses, dtype=float)
     chal = np.array(challenger_losses, dtype=float)
     diffs = champ - chal  # >0 means challenger has LOWER (better) loss
     mean_imp = float(np.mean(diffs))
 
+    if cluster_ids is not None:
+        buckets: dict[Any, list[float]] = {}
+        for cid, dv in zip(cluster_ids, diffs, strict=True):
+            buckets.setdefault(cid, []).append(float(dv))
+        boot_unit = np.array([float(np.mean(v)) for v in buckets.values()], dtype=float)
+        eff_clusters = len(boot_unit)
+    else:
+        boot_unit = diffs
+        eff_clusters = len(diffs)
+
     if mean_imp <= 0.0:
-        return {"promote": False, "status": "REJECTED_OVERFIT", "p_value": 1.0, "improvement": round(mean_imp, 5)}
+        return {
+            "promote": False, "status": "REJECTED_OVERFIT", "p_value": 1.0,
+            "improvement": round(mean_imp, 5), "effective_clusters": eff_clusters,
+        }
 
     rng = np.random.default_rng(seed)
-    n = len(diffs)
-    boot_means = [float(np.mean(rng.choice(diffs, size=n, replace=True))) for _ in range(n_bootstrap)]
+    n_u = len(boot_unit)
+    boot_means = [float(np.mean(rng.choice(boot_unit, size=n_u, replace=True))) for _ in range(n_bootstrap)]
     p_val = float(np.mean(np.array(boot_means) <= 0.0))
 
     coverage_ok = 0.72 <= challenger_coverage_80 <= 0.88
@@ -512,6 +531,7 @@ def evaluate_champion_challenger_gate(
         "p_value": round(p_val, 4),
         "improvement": round(mean_imp, 5),
         "coverage_ok": coverage_ok,
+        "effective_clusters": eff_clusters,
     }
 
 

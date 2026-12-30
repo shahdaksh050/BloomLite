@@ -178,6 +178,7 @@ def compute_universe_alphas(
     rows: list[dict[str, Any]],
     *,
     ic_overrides: dict[str, float] | None = None,
+    eff_ic_override: float | None = None,
     shrinkage: float = 0.35,
 ) -> dict[str, AlphaProfile]:
     """
@@ -234,10 +235,11 @@ def compute_universe_alphas(
             fz = {FACTOR_ORDER[j]: round(float(z_mat[idx, j]), 2) for j in range(len(FACTOR_ORDER))}
 
             # Expected 5-day idiosyncratic alpha return (Grinold & Kahn: IC * sigma_5d * z)
+            # Uses verified offline IC estimate when supplied; conservative 0.052 default (avoids 3.6x inflation).
             ewma_ann = float(row.get("ewma_vol_ann_pct") or row.get("annualized_vol_pct") or 22.0)
             sigma_5d = ewma_ann * math.sqrt(5.0 / 252.0)
-            eff_ic = 0.08
-            exp_ret_5d = round(max(-6.0, min(6.0, eff_ic * sigma_5d * alpha_z * 2.2)), 2)
+            eff_ic = max(0.015, min(0.12, float(eff_ic_override))) if eff_ic_override is not None else 0.052
+            exp_ret_5d = round(max(-6.0, min(6.0, eff_ic * sigma_5d * alpha_z)), 2)
 
             # 5-Vector Triangulation (XVARY): Accounting, Valuation/Mkt-Implied, PEAD/Ops, Trend, Macro
             v_acct = 0.6 * fz["quality_novy_marx"] + 0.4 * fz["accrual_quality"]

@@ -29,6 +29,7 @@ from app.adapters.live_feeds import (
     headlines_corroborate,
 )
 from app.adapters.official_apis import fetch_all_official_telemetry
+from app.adapters.option_chains import get_cached_option_chain
 from app.adapters.realtime_ws import tick_hub
 from app.alerts.dispatcher import get_recent_alert_logs, send_discord_alert, send_email_alert
 from app.alerts.kill_alerts import (
@@ -44,6 +45,7 @@ from app.core.security import sha256_hex
 from app.core.sessions import get_market_sessions
 from app.core.telemetry import telemetry
 from app.db.models import RawArtifact, WatchlistRow, get_session
+from app.derivatives.options_engine import build_options_summary
 from app.impact_engine.empirical_betas import estimate_universe_betas
 from app.impact_engine.knowledge_graph import (
     GLOBAL_SECTORS,
@@ -276,8 +278,29 @@ class BloomLiteHub:
                 blocked.discard(DataStatus.CORROBORATING)
             priority = (DataStatus.CONFLICTING, DataStatus.STALE, DataStatus.DEGRADED, DataStatus.CORROBORATING)
             status = next((item for item in priority if item in blocked), DataStatus.VERIFIED)
+            opt_summary = None
+            if quote.market == "US":
+                cached_chain = get_cached_option_chain(quote.symbol, preferred_days=14)
+                if cached_chain and cached_chain.get("oi_rows"):
+                    try:
+                        opt_summary = build_options_summary(
+                            symbol=quote.symbol,
+                            market=quote.market,
+                            spot_price=quote.price,
+                            days_to_expiry=int(cached_chain.get("days_to_expiry") or 14),
+                            oi_rows=cached_chain["oi_rows"],
+                            freshness_label=FreshnessLabel.DELAYED_15M,
+                            spot_change_pct=quote.change_pct,
+                            realized_vol_pct=vol_map.get(quote.symbol),
+                            rvol=quote.rvol,
+                            expiry_date=cached_chain.get("expiry_date"),
+                            chain_vol_oi_ratio=cached_chain.get("vol_oi_ratio"),
+                            atm_iv_override_pct=cached_chain.get("atm_iv_pct"),
+                        )
+                    except (KeyError, TypeError, ValueError):
+                        opt_summary = None
             signals.append(generate_trade_signal(
-                quote=quote, impacts=impacts, source_tiers=tiers, evidence_status=status, regime=self.regime,
+                quote=quote, impacts=impacts, options=opt_summary, source_tiers=tiers, evidence_status=status, regime=self.regime,
                 model_version="champion-v1.1" if state.promoted else "champion-v1.0",
                 interval_scale=state.scale if state.promoted else 1.0,
                 alpha_profile=self.alpha_profiles.get(quote.symbol),
@@ -618,6 +641,7 @@ class BloomLiteHub:
                 shock_magnitude=event.shock_magnitude, affected_sectors=event.affected_sectors,
                 affected_symbols=[], regime=self.regime, source_trust=event_trust[event.event_id],
                 max_results=len(UNIVERSE),
+                empirical_betas=self.empirical_betas,
             )
             # Comparisons cover all mapped names. Keep the original signal candidate limit.
             self.event_comparisons[event.event_id] = bands
@@ -642,7 +666,11 @@ class BloomLiteHub:
         # Two-pass synthesis: build observed screener features -> compute orthogonalized alphas -> emit final signals
         await asyncio.to_thread(self.rebuild_screener_cache)
         verified_rows = [row for row in self.screener_rows if row["quote_status"] == DataStatus.VERIFIED]
-        self.alpha_profiles = await asyncio.to_thread(compute_universe_alphas, verified_rows)
+        self.alpha_profiles = await asyncio.to_thread(
+            compute_universe_alphas,
+            verified_rows,
+            eff_ic_override=(self.challenger_21d or {}).get("selected_eff_ic"),
+        )
         state = calibration_state()
         self.signals = self._rebuild_signals(state)
         attach_signals(self.screener_rows, self.signals)

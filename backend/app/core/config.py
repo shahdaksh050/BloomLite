@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     port: int = 8000
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
     bloomlite_public_url: str = "http://localhost:3000"
+    bloomlite_api_token: str = ""  # Optional; when set, required as X-BloomLite-Token on mutating routes & /ws/live
 
     # LLM (Gemini primary + deterministic fallback)
     gemini_api_key: str = ""

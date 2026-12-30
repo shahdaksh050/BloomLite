@@ -94,11 +94,38 @@ PIT_BASELINE_WEIGHTS: dict[str, float] = {
     "oil_shock_interact": 0.06,
 }
 
+SWING_FACTORS: tuple[str, ...] = (
+    "rev_5d",
+    "rev_21d",
+    "mom_12_1",
+    "breakout_pos_20d",
+    "vol_ratio_signed",
+    "low_vol_stability",
+    "frac_diff_z",
+    "oil_beta_emp",
+)
+
+SWING_BASELINE_WEIGHTS: dict[str, float] = {
+    "rev_5d": 0.16,
+    "rev_21d": 0.14,
+    "mom_12_1": 0.16,
+    "breakout_pos_20d": 0.14,
+    "vol_ratio_signed": 0.12,
+    "low_vol_stability": 0.10,
+    "frac_diff_z": 0.10,
+    "oil_beta_emp": 0.08,
+}
+
+# Annualized short-borrow fee assumption for US equities (conservative liquid large-cap)
+US_SHORT_BORROW_ANN_BPS = 50.0
+
 DEFAULT_ARTIFACT_PATH = Path(__file__).resolve().parents[2] / "data" / "models" / "challenger_trained.json"
 
 
-def artifact_path(horizon: int, *, synthetic: bool = False, pit: bool = False) -> Path:
+def artifact_path(horizon: int, *, synthetic: bool = False, pit: bool = False, feature_set: str = "ohlcv_8f") -> Path:
     suffix = "" if horizon == 5 else f"_{horizon}d"
+    if feature_set == "swing_8f":
+        suffix += "_swing"
     if pit:
         suffix += "_pit"
     if synthetic:
@@ -113,11 +140,12 @@ class RebalanceSample:
     as_of_date: str
     symbols: list[str]
     markets: list[str]
-    feature_matrix: np.ndarray  # shape: (n_assets, n_factors) — Z-scored & orthogonalized
-    forward_returns_pct: np.ndarray  # realized return over (t, t+H]
+    feature_matrix: np.ndarray  # shape: (n_assets, n_factors) — Z-scored & orthogonalized (per market when enabled)
+    forward_returns_pct: np.ndarray  # target return over (t, t+H] (beta/market-neutral residual when target_mode='residual')
     ewma_vol_5d_pct: np.ndarray  # volatility forecast made at t (for base p10/p90 band width)
     entry_prices: np.ndarray  # exact observed close price at rebalance bar t
     price_paths: list[list[float]]  # bars (t+1..t+H] strictly for triple-barrier labeling
+    raw_forward_returns_pct: np.ndarray | None = None  # actual tradable return over (t, t+H] for execution P&L
 
 
 @dataclass(frozen=True)
@@ -222,7 +250,7 @@ def compute_pit_features_at_bar(
         p1 = float(hist[-1 - end_off])
         return ((p1 / p0) - 1.0) * 100.0 if (p0 > 0 and p1 > 0) else float("nan")
 
-    mom_12_1 = _ret(252, 21) if n >= 253 else _ret(max(63, n - 1), 21)
+    mom_12_1 = _ret(252, 21) if n >= 253 else float("nan")
     mom_6_1 = _ret(126, 21) if n >= 127 else float("nan")
     rev_1m = -_ret(21, 0) if n >= 22 else float("nan")
 
@@ -257,6 +285,95 @@ def compute_pit_features_at_bar(
 
     feats = [mom_12_1, mom_6_1, rev_1m, low_vol_stab, trend_ema, z20_rev, fd_z, oil_beta]
     return feats, ewma_vol
+
+
+def compute_pit_swing_features_at_bar(
+    close_arr: np.ndarray,
+    t: int,
+    *,
+    oil_ret_arr: np.ndarray | None = None,
+    vol_arr: np.ndarray | None = None,
+) -> tuple[list[float], float]:
+    """
+    Strictly point-in-time higher-velocity swing feature vector (5d-15d focus).
+    Reads ONLY `close_arr[:t+1]`, `vol_arr[:t+1]`, and `oil_ret_arr[:t+1]`.
+    """
+    hist = close_arr[: t + 1]
+    n = len(hist)
+    last = float(hist[-1])
+
+    def _ret(start_off: int, end_off: int) -> float:
+        if n <= start_off or end_off >= start_off:
+            return float("nan")
+        p0 = float(hist[-1 - start_off])
+        p1 = float(hist[-1 - end_off])
+        return ((p1 / p0) - 1.0) * 100.0 if (p0 > 0 and p1 > 0) else float("nan")
+
+    rev_5d = -_ret(5, 0) if n >= 6 else float("nan")
+    rev_21d = -_ret(21, 0) if n >= 22 else float("nan")
+    mom_12_1 = _ret(252, 21) if n >= 253 else float("nan")
+
+    win20 = hist[-min(20, n) :]
+    hi20 = float(np.nanmax(win20))
+    lo20 = float(np.nanmin(win20))
+    rng20 = hi20 - lo20
+    breakout_pos = ((last - lo20) / rng20 - 0.5) * 2.0 if rng20 > 1e-8 else 0.0
+
+    vol_ratio_signed = 0.0
+    if vol_arr is not None and t >= 20:
+        v5 = vol_arr[max(0, t - 4) : t + 1]
+        v20 = vol_arr[max(0, t - 19) : t + 1]
+        v5_ok = v5[np.isfinite(v5) & (v5 > 0)]
+        v20_ok = v20[np.isfinite(v20) & (v20 > 0)]
+        r5 = _ret(5, 0)
+        if len(v5_ok) >= 3 and len(v20_ok) >= 10 and math.isfinite(r5):
+            rvol = float(np.mean(v5_ok)) / max(float(np.mean(v20_ok)), 1e-6)
+            sgn = 1.0 if r5 > 0 else (-1.0 if r5 < 0 else 0.0)
+            vol_ratio_signed = max(-3.0, min(3.0, (rvol - 1.0) * sgn))
+
+    ewma_vol = _ewma_vol_ann_from_slice(hist)
+    low_vol_stab = -ewma_vol
+    fd_z = _frac_diff_z_from_slice(hist, d=0.4)
+
+    oil_beta = 0.0
+    if oil_ret_arr is not None and n >= 40:
+        a_slice = hist[-64:]
+        o_slice = oil_ret_arr[max(0, t - 62) : t + 1]
+        if len(a_slice) >= 31 and len(o_slice) == len(a_slice) - 1:
+            ar = (a_slice[1:] / np.maximum(a_slice[:-1], 1e-6)) - 1.0
+            mask = np.isfinite(ar) & np.isfinite(o_slice)
+            if int(mask.sum()) >= 25:
+                vx = float(np.var(o_slice[mask]))
+                if vx > 1e-10:
+                    cov = float(np.cov(o_slice[mask], ar[mask], ddof=0)[0, 1])
+                    n_ok = int(mask.sum())
+                    lam = n_ok / (n_ok + 60.0)
+                    oil_beta = max(-2.0, min(2.0, lam * (cov / vx)))
+
+    feats = [rev_5d, rev_21d, mom_12_1, breakout_pos, vol_ratio_signed, low_vol_stab, fd_z, oil_beta]
+    return feats, ewma_vol
+
+
+def _estimate_pit_market_beta(close_col: np.ndarray, bench_ret_arr: np.ndarray | None, t: int) -> float:
+    """Strictly causal shrunk market beta at bar `t` (uses only returns up to bar `t`)."""
+    if bench_ret_arr is None or t < 40:
+        return 1.0
+    a_slice = close_col[max(0, t - 126) : t + 1]
+    b_slice = bench_ret_arr[max(0, t - len(a_slice) + 2) : t + 1]
+    if len(a_slice) < 31 or len(b_slice) != len(a_slice) - 1:
+        return 1.0
+    ar = (a_slice[1:] / np.maximum(a_slice[:-1], 1e-6)) - 1.0
+    mask = np.isfinite(ar) & np.isfinite(b_slice)
+    n_ok = int(mask.sum())
+    if n_ok < 25:
+        return 1.0
+    vx = float(np.var(b_slice[mask]))
+    if vx <= 1e-10:
+        return 1.0
+    cov = float(np.cov(b_slice[mask], ar[mask], ddof=0)[0, 1])
+    beta_ols = cov / vx
+    lam = n_ok / (n_ok + 60.0)
+    return max(-0.5, min(2.5, lam * beta_ols + (1.0 - lam) * 1.0))
 
 
 def _compute_oil_20d_zscore(oil_ret_arr: np.ndarray | None, t: int) -> float:
@@ -312,15 +429,23 @@ def build_pit_panel(
     *,
     horizon: int = 5,
     step: int | None = None,
-    min_warmup: int = 160,
+    min_warmup: int = 253,
     oil_series: pd.Series | None = None,
+    volume_panel: pd.DataFrame | None = None,
+    benchmark_map: dict[str, pd.Series] | None = None,
     xbrl_payloads: dict[str, dict[str, Any]] | None = None,
     earnings_history: dict[str, list[tuple[str, float, float]]] | None = None,
     include_pit_fundamentals: bool = False,
+    feature_set: str = "ohlcv_8f",
+    target_mode: str = "residual",
+    market_partition: bool = True,
 ) -> list[RebalanceSample]:
     """
     Construct non-overlapping point-in-time cross-sectional rebalance samples from a
     DataFrame of aligned daily Close prices (index = dates, columns = symbols).
+    - `market_partition=True` z-scores and orthogonalizes US & IN separately (matches live combiner).
+    - `target_mode='residual'` removes PIT market beta * benchmark return (or within-market mean
+      when benchmark series are absent) so alpha models cannot win purely on bull-market beta drift.
     """
     if close_panel.empty or horizon < 1:
         return []
@@ -336,6 +461,20 @@ def build_pit_panel(
         aligned_oil = oil_series.reindex(dates).ffill()
         oil_ret_arr = aligned_oil.pct_change().to_numpy(dtype=float)
 
+    vol_mat: np.ndarray | None = None
+    if volume_panel is not None and not volume_panel.empty:
+        vp = volume_panel.reindex(index=dates, columns=syms).replace([np.inf, -np.inf], np.nan)
+        vol_mat = vp.to_numpy(dtype=float)
+
+    bench_close_arrs: dict[str, np.ndarray] = {}
+    bench_ret_arrs: dict[str, np.ndarray] = {}
+    if benchmark_map:
+        for mk, bs in benchmark_map.items():
+            if bs is not None and not bs.empty:
+                al = bs.reindex(dates).ffill()
+                bench_close_arrs[mk] = al.to_numpy(dtype=float)
+                bench_ret_arrs[mk] = al.pct_change().to_numpy(dtype=float)
+
     markets_lookup = {a.symbol: a.market for a in UNIVERSE}
     step_bars = max(1, step or horizon)
     mat_close = df[syms].to_numpy(dtype=float)
@@ -346,7 +485,8 @@ def build_pit_panel(
         raw_rows: list[list[float]] = []
         valid_syms: list[str] = []
         valid_mkts: list[str] = []
-        fwd_rets: list[float] = []
+        raw_fwd_rets: list[float] = []
+        target_rets: list[float] = []
         vol_h_list: list[float] = []
         entry_px_list: list[float] = []
         paths: list[list[float]] = []
@@ -359,7 +499,11 @@ def build_pit_panel(
             p_fut = float(col[t + horizon])
             if not (math.isfinite(p_now) and math.isfinite(p_fut) and p_now > 0 and p_fut > 0):
                 continue
-            feats, ewma_ann = compute_pit_features_at_bar(col, t, oil_ret_arr=oil_ret_arr)
+            v_col = vol_mat[:, j] if vol_mat is not None else None
+            if feature_set == "swing_8f":
+                feats, ewma_ann = compute_pit_swing_features_at_bar(col, t, oil_ret_arr=oil_ret_arr, vol_arr=v_col)
+            else:
+                feats, ewma_ann = compute_pit_features_at_bar(col, t, oil_ret_arr=oil_ret_arr)
             if use_pit:
                 feats = feats + _extract_pit_extra_features(
                     symbol=sym,
@@ -369,11 +513,22 @@ def build_pit_panel(
                     xbrl_payload=xbrl_payloads.get(sym) if xbrl_payloads else None,
                     earnings_hist=earnings_history.get(sym) if earnings_history else None,
                 )
+            mkt = markets_lookup.get(sym, "IN" if sym.endswith(".NS") else "US")
+            raw_ret = ((p_fut / p_now) - 1.0) * 100.0
+            resid_ret = raw_ret
+            if target_mode == "residual" and mkt in bench_close_arrs:
+                bc = bench_close_arrs[mkt]
+                b_now, b_fut = float(bc[t]), float(bc[t + horizon])
+                if math.isfinite(b_now) and math.isfinite(b_fut) and b_now > 0 and b_fut > 0:
+                    b_fwd = ((b_fut / b_now) - 1.0) * 100.0
+                    beta_i = _estimate_pit_market_beta(col, bench_ret_arrs.get(mkt), t)
+                    resid_ret = raw_ret - beta_i * b_fwd
             path = [float(x) for x in col[t + 1 : t + horizon + 1] if math.isfinite(x) and x > 0]
             raw_rows.append(feats)
             valid_syms.append(sym)
-            valid_mkts.append(markets_lookup.get(sym, "IN" if sym.endswith(".NS") else "US"))
-            fwd_rets.append(((p_fut / p_now) - 1.0) * 100.0)
+            valid_mkts.append(mkt)
+            raw_fwd_rets.append(raw_ret)
+            target_rets.append(resid_ret)
             vol_h_list.append(ewma_ann * math.sqrt(horizon / 252.0))
             entry_px_list.append(p_now)
             paths.append(path)
@@ -382,8 +537,30 @@ def build_pit_panel(
             continue
 
         raw_mat = np.array(raw_rows, dtype=float)
-        z_mat = np.column_stack([_winsorized_z_col(raw_mat[:, k]) for k in range(raw_mat.shape[1])])
-        orth_mat = _orthogonalize_matrix(z_mat)
+        orth_mat = np.zeros_like(raw_mat)
+        target_arr = np.array(target_rets, dtype=float)
+
+        if market_partition:
+            # Partition standardization & orthogonalization by market (matches live alpha_combiner.py)
+            mkt_groups: dict[str, list[int]] = {}
+            for i_row, mk in enumerate(valid_mkts):
+                mkt_groups.setdefault(mk, []).append(i_row)
+            for mk, idxs in mkt_groups.items():
+                if len(idxs) >= 4:
+                    sub_raw = raw_mat[idxs]
+                    sub_z = np.column_stack([_winsorized_z_col(sub_raw[:, k]) for k in range(sub_raw.shape[1])])
+                    orth_mat[idxs] = _orthogonalize_matrix(sub_z)
+                else:
+                    sub_z = np.column_stack([_winsorized_z_col(raw_mat[:, k]) for k in range(raw_mat.shape[1])])
+                    orth_mat[idxs] = sub_z[idxs]
+                # Fallback cross-sectional demeaning when benchmark series for that market is absent
+                if target_mode == "residual" and mk not in bench_close_arrs and len(idxs) >= 4:
+                    target_arr[idxs] = target_arr[idxs] - float(np.mean(target_arr[idxs]))
+        else:
+            z_mat = np.column_stack([_winsorized_z_col(raw_mat[:, k]) for k in range(raw_mat.shape[1])])
+            orth_mat = _orthogonalize_matrix(z_mat)
+            if target_mode == "residual" and not bench_close_arrs:
+                target_arr = target_arr - float(np.mean(target_arr))
 
         dt_str = str(dates[t].date()) if hasattr(dates[t], "date") else str(dates[t])
         samples.append(
@@ -393,10 +570,11 @@ def build_pit_panel(
                 symbols=valid_syms,
                 markets=valid_mkts,
                 feature_matrix=orth_mat,
-                forward_returns_pct=np.array(fwd_rets, dtype=float),
+                forward_returns_pct=target_arr,
                 ewma_vol_5d_pct=np.array(vol_h_list, dtype=float),
                 entry_prices=np.array(entry_px_list, dtype=float),
                 price_paths=paths,
+                raw_forward_returns_pct=np.array(raw_fwd_rets, dtype=float),
             )
         )
     return samples
@@ -497,6 +675,7 @@ def _evaluate_model_oos(
     period_ics: list[float] = []
     period_rets: list[float] = []
     losses: list[float] = []
+    cluster_ids: list[str] = []
     reals: list[float] = []
     qls: list[float] = []
     qhs: list[float] = []
@@ -505,10 +684,14 @@ def _evaluate_model_oos(
     tb_total = 0
     trades_won = 0
     trades_total = 0
+    us_ls_rets: list[float] = []
+    in_lo_rets: list[float] = []
+    borrow_pct = (US_SHORT_BORROW_ANN_BPS / 100.0) * (max(1, horizon) / 252.0)
 
     for s in test_samples:
         scores = s.feature_matrix @ w_vec
         y = s.forward_returns_pct
+        y_exec = s.raw_forward_returns_pct if s.raw_forward_returns_pct is not None else y
         if len(y) >= 6 and float(np.std(scores)) > 1e-8 and float(np.std(y)) > 1e-8:
             c = spearmanr(scores, y).statistic
             if c is not None and math.isfinite(c):
@@ -519,36 +702,71 @@ def _evaluate_model_oos(
         p10s = preds - base_half * scale_lo
         p90s = preds + base_half * scale_hi
 
-        # Long top-quartile vs short bottom-quartile cross-sectional portfolio (net of round-trip costs)
-        order = np.argsort(scores)
-        q_n = max(1, len(order) // 4)
-        short_idx = order[:q_n]
-        long_idx = order[-q_n:]
+        # Realistic per-market execution (A1): US Long+Short (incl. borrow), India Long-only cash (incl. STT)
         p_pnl: list[float] = []
-        for idx_i in long_idx:
-            cost_pct = ROUND_TRIP_COST_BPS.get(s.markets[idx_i], 15.0) / 100.0
-            net_r = float(y[idx_i]) - cost_pct
-            p_pnl.append(net_r)
-            trades_total += 1
-            trades_won += int(net_r > 0)
-            pt = max(1.5, float(s.ewma_vol_5d_pct[idx_i]) * 1.4)
-            sl = max(1.2, float(s.ewma_vol_5d_pct[idx_i]) * 1.1)
-            lbl = label_triple_barrier(
-                s.price_paths[idx_i],
-                entry_price=float(s.entry_prices[idx_i]),
-                profit_take_pct=pt,
-                stop_loss_pct=sl,
-                direction=1,
-            )
-            if lbl != 0:
-                tb_total += 1
-                tb_hits += int(lbl == 1)
-        for idx_i in short_idx:
-            cost_pct = ROUND_TRIP_COST_BPS.get(s.markets[idx_i], 15.0) / 100.0
-            net_r = -float(y[idx_i]) - cost_pct
-            p_pnl.append(net_r)
-            trades_total += 1
-            trades_won += int(net_r > 0)
+        us_idxs = [i for i, mk in enumerate(s.markets) if mk != "IN"]
+        in_idxs = [i for i, mk in enumerate(s.markets) if mk == "IN"]
+
+        us_period: list[float] = []
+        if len(us_idxs) >= 4:
+            u_ord = sorted(us_idxs, key=lambda i: float(scores[i]))
+            q_u = max(1, len(u_ord) // 4)
+            for idx_i in u_ord[-q_u:]:
+                cost_pct = ROUND_TRIP_COST_BPS.get("US", 10.0) / 100.0
+                net_r = float(y_exec[idx_i]) - cost_pct
+                p_pnl.append(net_r)
+                us_period.append(net_r)
+                trades_total += 1
+                trades_won += int(net_r > 0)
+                pt = max(1.5, float(s.ewma_vol_5d_pct[idx_i]) * 1.4)
+                sl = max(1.2, float(s.ewma_vol_5d_pct[idx_i]) * 1.1)
+                lbl = label_triple_barrier(
+                    s.price_paths[idx_i],
+                    entry_price=float(s.entry_prices[idx_i]),
+                    profit_take_pct=pt,
+                    stop_loss_pct=sl,
+                    direction=1,
+                )
+                if lbl != 0:
+                    tb_total += 1
+                    tb_hits += int(lbl == 1)
+            for idx_i in u_ord[:q_u]:
+                cost_pct = (ROUND_TRIP_COST_BPS.get("US", 10.0) / 100.0) + borrow_pct
+                net_r = -float(y_exec[idx_i]) - cost_pct
+                p_pnl.append(net_r)
+                us_period.append(net_r)
+                trades_total += 1
+                trades_won += int(net_r > 0)
+        if us_period:
+            us_ls_rets.append(float(np.mean(us_period)))
+
+        in_period: list[float] = []
+        if len(in_idxs) >= 4:
+            i_ord = sorted(in_idxs, key=lambda i: float(scores[i]))
+            q_in = max(1, len(i_ord) // 4)
+            # India equity delivery: LONG-ONLY cash (bearish signals are exits/avoids or F&O hedges, never free cash shorts)
+            for idx_i in i_ord[-q_in:]:
+                cost_pct = 0.24  # STT + stamp + exchange/SEBI/GST round-trip estimate
+                net_r = float(y_exec[idx_i]) - cost_pct
+                p_pnl.append(net_r)
+                in_period.append(net_r)
+                trades_total += 1
+                trades_won += int(net_r > 0)
+                pt = max(1.5, float(s.ewma_vol_5d_pct[idx_i]) * 1.4)
+                sl = max(1.2, float(s.ewma_vol_5d_pct[idx_i]) * 1.1)
+                lbl = label_triple_barrier(
+                    s.price_paths[idx_i],
+                    entry_price=float(s.entry_prices[idx_i]),
+                    profit_take_pct=pt,
+                    stop_loss_pct=sl,
+                    direction=1,
+                )
+                if lbl != 0:
+                    tb_total += 1
+                    tb_hits += int(lbl == 1)
+        if in_period:
+            in_lo_rets.append(float(np.mean(in_period)))
+
         if p_pnl:
             period_rets.append(float(np.mean(p_pnl)))
 
@@ -557,6 +775,7 @@ def _evaluate_model_oos(
             losses.append(
                 (pinball_loss(rv, float(p10), 0.10) + pinball_loss(rv, float(p50), 0.50) + pinball_loss(rv, float(p90), 0.90)) / 3.0
             )
+            cluster_ids.append(s.as_of_date)
             reals.append(rv)
             qls.append(float(p10))
             qhs.append(float(p90))
@@ -570,9 +789,14 @@ def _evaluate_model_oos(
     ann_factor = 252.0 / max(1, horizon)
     r_sd = float(np.std(period_rets, ddof=1)) if len(period_rets) >= 2 else 0.0
     net_sharpe = (float(np.mean(period_rets)) / r_sd * math.sqrt(ann_factor)) if r_sd > 1e-8 else 0.0
+    u_sd = float(np.std(us_ls_rets, ddof=1)) if len(us_ls_rets) >= 2 else 0.0
+    us_ls_sharpe = (float(np.mean(us_ls_rets)) / u_sd * math.sqrt(ann_factor)) if u_sd > 1e-8 else 0.0
+    in_sd = float(np.std(in_lo_rets, ddof=1)) if len(in_lo_rets) >= 2 else 0.0
+    in_lo_sharpe = (float(np.mean(in_lo_rets)) / in_sd * math.sqrt(ann_factor)) if in_sd > 1e-8 else 0.0
 
     return {
         "losses": losses,
+        "cluster_ids": cluster_ids,
         "mean_pinball": float(np.mean(losses)) if losses else 0.0,
         "mean_ic": round(mean_ic, 4),
         "ic_ir": round(ic_ir, 3),
@@ -581,6 +805,8 @@ def _evaluate_model_oos(
         "asaci_hi": asaci.alpha_hi,
         "period_rets": period_rets,
         "net_sharpe": round(net_sharpe, 3),
+        "us_ls_sharpe": round(us_ls_sharpe, 3),
+        "in_long_only_sharpe": round(in_lo_sharpe, 3),
         "win_rate_pct": round((trades_won / max(1, trades_total)) * 100.0, 1),
         "tb_hit_rate_pct": round((tb_hits / max(1, tb_total)) * 100.0, 1) if tb_total > 0 else 0.0,
     }
@@ -626,25 +852,36 @@ def compute_ic_decay_profile(
     factor_names: tuple[str, ...] = TRAIN_FACTORS,
     horizons: tuple[int, ...] = (1, 5, 10, 21, 63),
     oil_series: pd.Series | None = None,
+    volume_panel: pd.DataFrame | None = None,
+    benchmark_map: dict[str, pd.Series] | None = None,
     xbrl_payloads: dict[str, dict[str, Any]] | None = None,
     earnings_history: dict[str, list[tuple[str, float, float]]] | None = None,
     include_pit_fundamentals: bool = False,
-    min_warmup: int = 160,
+    feature_set: str = "ohlcv_8f",
+    target_mode: str = "residual",
+    market_partition: bool = True,
+    min_warmup: int = 253,
 ) -> list[dict[str, Any]]:
-    """Measure cross-sectional Spearman IC decay across multiple forward horizons (signal half-life)."""
+    """Measure strictly non-overlapping cross-sectional Spearman IC decay across horizons."""
     w_vec = _weights_dict_to_vec(weights, factor_names)
     profile: list[dict[str, Any]] = []
     for h in horizons:
-        step_h = max(5, min(h, 21))
+        # Strictly non-overlapping step=h so multi-week IC_IR is never inflated by overlapping returns
+        step_h = max(1, h)
         samples = build_pit_panel(
             close_panel,
             horizon=h,
             step=step_h,
             min_warmup=min_warmup,
             oil_series=oil_series,
+            volume_panel=volume_panel,
+            benchmark_map=benchmark_map,
             xbrl_payloads=xbrl_payloads,
             earnings_history=earnings_history,
             include_pit_fundamentals=include_pit_fundamentals,
+            feature_set=feature_set,
+            target_mode=target_mode,
+            market_partition=market_partition,
         )
         ics: list[float] = []
         for s in samples:
@@ -654,7 +891,7 @@ def compute_ic_decay_profile(
                 if c is not None and math.isfinite(c):
                     ics.append(float(c))
         mean_ic = round(float(np.mean(ics)), 4) if ics else 0.0
-        ic_sd = float(np.std(ics, ddof=1)) if len(ics) >= 2 else 0.0
+        ic_sd = float(np.std(ics, ddof=1)) if len(ics) >= 5 else 0.0
         ic_ir = round(mean_ic / ic_sd, 3) if ic_sd > 1e-8 else 0.0
         profile.append({"horizon_days": h, "mean_ic": mean_ic, "ic_ir": ic_ir, "samples": len(ics)})
     return profile
@@ -670,16 +907,23 @@ def run_recursive_training(
     *,
     horizon: int = 5,
     rounds: int = 3,
-    train_frac: float = 0.60,
+    train_frac: float = 0.50,
     oil_series: pd.Series | None = None,
+    volume_panel: pd.DataFrame | None = None,
+    benchmark_map: dict[str, pd.Series] | None = None,
     xbrl_payloads: dict[str, dict[str, Any]] | None = None,
     earnings_history: dict[str, list[tuple[str, float, float]]] | None = None,
     include_pit_fundamentals: bool = False,
+    feature_set: str = "ohlcv_8f",
+    target_mode: str = "residual",
+    market_partition: bool = True,
     output_path: Path | None = None,
-    min_warmup: int = 160,
+    min_warmup: int = 253,
 ) -> dict[str, Any]:
     """
     Execute multi-round recursive self-improvement training strictly out-of-sample.
+    Uses a 3-way purged/embargoed split (train / val / locked holdout) when >= 28 samples exist
+    so multi-round selection never leaks into the final holdout metrics.
     Writes checksummed artifact to `output_path` if provided (NEVER touches SQLite ledger).
     """
     source = close_panel.attrs.get("data_source", "HISTORICAL")
@@ -689,26 +933,49 @@ def run_recursive_training(
     ):
         raise ValueError("Synthetic training cannot overwrite a live model")
     use_pit = bool(include_pit_fundamentals or xbrl_payloads or earnings_history)
-    factor_names = TRAIN_FACTORS + PIT_EXTRA_FACTORS if use_pit else TRAIN_FACTORS
-    prior_base = PIT_BASELINE_WEIGHTS if use_pit else BASELINE_WEIGHTS
+    base_factors = SWING_FACTORS if feature_set == "swing_8f" else TRAIN_FACTORS
+    base_priors = SWING_BASELINE_WEIGHTS if feature_set == "swing_8f" else BASELINE_WEIGHTS
+    factor_names = base_factors + PIT_EXTRA_FACTORS if use_pit else base_factors
+    prior_base = {**base_priors, **{k: PIT_BASELINE_WEIGHTS[k] for k in PIT_EXTRA_FACTORS}} if use_pit else base_priors
+    resolved_feat_name = f"{feature_set}_pit" if use_pit and feature_set == "swing_8f" else ("pit_14f" if use_pit else feature_set)
+
+    # Guard tests/small synthetic panels where bars < 253 + 16*H
+    eff_warmup = min_warmup
+    if len(close_panel) - horizon - eff_warmup < 16 * horizon and min_warmup == 253:
+        eff_warmup = max(120, len(close_panel) - 20 * horizon)
 
     samples = build_pit_panel(
         close_panel,
         horizon=horizon,
-        min_warmup=min_warmup,
+        min_warmup=eff_warmup,
         oil_series=oil_series,
+        volume_panel=volume_panel,
+        benchmark_map=benchmark_map,
         xbrl_payloads=xbrl_payloads,
         earnings_history=earnings_history,
         include_pit_fundamentals=use_pit,
+        feature_set=feature_set,
+        target_mode=target_mode,
+        market_partition=market_partition,
     )
     if len(samples) < 16:
         raise ValueError(f"Need >=16 rebalance samples for walk-forward training, got {len(samples)}")
 
-    # Strictly chronological split with embargo gap of 1 full horizon between train & OOS test
-    split_i = max(8, min(len(samples) - 6, int(len(samples) * train_frac)))
+    # Strictly chronological 3-way split (train / val / untouched holdout) with 1-horizon embargo gaps
     embargo_gap = 1
-    base_train = samples[: max(6, split_i - embargo_gap)]
-    oos_test = samples[split_i:]
+    if len(samples) >= 28:
+        split_mode = "3way_purged_holdout"
+        train_end = max(10, int(len(samples) * train_frac))
+        val_end = max(train_end + 7, int(len(samples) * 0.75))
+        base_train = samples[: max(8, train_end - embargo_gap)]
+        val_samples = samples[train_end : max(train_end + 5, val_end - embargo_gap)]
+        holdout_samples = samples[val_end:]
+    else:
+        split_mode = "2way_purged_oos"
+        split_i = max(8, min(len(samples) - 6, int(len(samples) * 0.60)))
+        base_train = samples[: max(6, split_i - embargo_gap)]
+        val_samples = samples[split_i:]
+        holdout_samples = val_samples
 
     incumbent_w = dict(prior_base)
     incumbent_scale_lo = 1.0
@@ -719,26 +986,25 @@ def run_recursive_training(
     round_logs: list[RoundMetrics] = []
     accepted_any = False
 
-    # Baseline champion losses on the locked OOS window
-    inc_eval = _evaluate_model_oos(
-        oos_test,
-        incumbent_w,
+    # Rounds optimize & gate strictly on `val_samples` with DATE-CLUSTERED block bootstrap
+    baseline_val_eval = _evaluate_model_oos(
+        val_samples,
+        dict(prior_base),
         factor_names=factor_names,
-        scale_lo=incumbent_scale_lo,
-        scale_hi=incumbent_scale_hi,
-        eff_ic=incumbent_eff_ic,
+        scale_lo=1.0,
+        scale_hi=1.0,
+        eff_ic=0.05,
         horizon=horizon,
     )
+    inc_eval = baseline_val_eval
 
     for r_num in range(1, max(1, rounds) + 1):
-        # Recursive self-improvement: each round tightens shrinkage regularization & uses incumbent as prior
-        shrink = min(0.75, 0.30 + r_num * 0.12)
+        shrink = min(0.80, 0.35 + r_num * 0.12)
         cand_w, cand_slo, cand_shi, cand_ic = _fit_shrunk_ic_weights(
             base_train, incumbent_w, factor_names=factor_names, shrinkage=shrink
         )
-        # Apply gentle ASACI feedback damping from prior training residuals inside candidate round
         cand_eval = _evaluate_model_oos(
-            oos_test,
+            val_samples,
             cand_w,
             factor_names=factor_names,
             scale_lo=cand_slo,
@@ -752,6 +1018,7 @@ def run_recursive_training(
             cand_eval["coverage_80"],
             min_samples=30,
             seed=42 + r_num,
+            cluster_ids=cand_eval["cluster_ids"],
         )
         dsr = compute_deflated_sharpe_ratio(cand_eval["period_rets"], n_trials=r_num)
         accepted = bool(gate["promote"])
@@ -789,30 +1056,73 @@ def run_recursive_training(
             inc_eval = cand_eval
             accepted_any = True
 
-    # Evaluate IC decay strictly out-of-sample (keep causal warmup before oos_start_idx)
-    oos_start_idx = oos_test[0].rebalance_idx
-    slice_start = max(0, oos_start_idx - min_warmup)
+    # Evaluate the single chosen winner ONCE on the untouched holdout window
+    hold_base = _evaluate_model_oos(
+        holdout_samples,
+        dict(prior_base),
+        factor_names=factor_names,
+        scale_lo=1.0,
+        scale_hi=1.0,
+        eff_ic=0.05,
+        horizon=horizon,
+    )
+    hold_eval = _evaluate_model_oos(
+        holdout_samples,
+        incumbent_w,
+        factor_names=factor_names,
+        scale_lo=incumbent_scale_lo,
+        scale_hi=incumbent_scale_hi,
+        eff_ic=incumbent_eff_ic,
+        horizon=horizon,
+    )
+    hold_gate = evaluate_champion_challenger_gate(
+        hold_base["losses"],
+        hold_eval["losses"],
+        hold_eval["coverage_80"],
+        min_samples=30,
+        seed=999,
+        cluster_ids=hold_eval["cluster_ids"],
+    )
+
+    # Evaluate non-overlapping IC decay strictly on holdout (keep causal warmup before holdout_start_idx)
+    oos_start_idx = holdout_samples[0].rebalance_idx
+    slice_start = max(0, oos_start_idx - eff_warmup)
     oos_panel = close_panel.sort_index().iloc[slice_start:]
+    oos_vol_panel = volume_panel.sort_index().iloc[slice_start:] if volume_panel is not None else None
     oos_warmup = oos_start_idx - slice_start
     ic_decay = compute_ic_decay_profile(
         oos_panel,
         incumbent_w,
         factor_names=factor_names,
         oil_series=oil_series,
+        volume_panel=oos_vol_panel,
+        benchmark_map=benchmark_map,
         xbrl_payloads=xbrl_payloads,
         earnings_history=earnings_history,
         include_pit_fundamentals=use_pit,
+        feature_set=feature_set,
+        target_mode=target_mode,
+        market_partition=market_partition,
         min_warmup=oos_warmup,
     )
 
+    sign_flipped = [
+        f for f in factor_names
+        if prior_base.get(f, 0.0) > 0 and incumbent_w.get(f, 0.0) < -0.05
+    ]
+
     core_payload = {
         "data_source": source,
-        "feature_set": "pit_14f" if use_pit else "ohlcv_8f",
+        "feature_set": resolved_feat_name,
+        "target_mode": target_mode,
+        "market_partition": market_partition,
+        "split_mode": split_mode,
+        "execution_model": "US_LS_10bps_50bps_borrow__IN_LONG_ONLY_24bps",
         "pit_xbrl_symbols": len(xbrl_payloads) if xbrl_payloads else 0,
         "pit_earnings_symbols": len(earnings_history) if earnings_history else 0,
-        "ic_decay_scope": "OOS",
+        "ic_decay_scope": "HOLDOUT_NON_OVERLAPPING",
         "ic_decay_profile": ic_decay,
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "orthogonalization": "symmetric_lowdin",
         "trained_at_utc": datetime.now(UTC).isoformat(),
         "status": "PROMOTED_OFFLINE" if accepted_any else "REJECTED_KEEP_BASELINE",
@@ -821,13 +1131,33 @@ def run_recursive_training(
         "universe_size": len(close_panel.columns),
         "rebalance_samples_total": len(samples),
         "train_period": [base_train[0].as_of_date, base_train[-1].as_of_date],
-        "oos_test_period": [oos_test[0].as_of_date, oos_test[-1].as_of_date],
+        "val_period": [val_samples[0].as_of_date, val_samples[-1].as_of_date],
+        "oos_test_period": [holdout_samples[0].as_of_date, holdout_samples[-1].as_of_date],
         "cpcv_mean_ic": cpcv_ic,
         "cpcv_positive_ratio": cpcv_pos,
+        "effective_val_clusters": len(val_samples),
+        "effective_holdout_clusters": len(holdout_samples),
+        "sign_flipped_factors": sign_flipped,
         "selected_weights": incumbent_w,
         "selected_scale_lo": incumbent_scale_lo,
+        "selected_scale_lo_safe": max(1.0, incumbent_scale_lo),
         "selected_scale_hi": incumbent_scale_hi,
         "selected_eff_ic": incumbent_eff_ic,
+        "holdout_metrics": {
+            "mean_ic": hold_eval["mean_ic"],
+            "ic_ir": hold_eval["ic_ir"],
+            "net_sharpe": hold_eval["net_sharpe"],
+            "us_ls_sharpe": hold_eval["us_ls_sharpe"],
+            "in_long_only_sharpe": hold_eval["in_long_only_sharpe"],
+            "win_rate_pct": hold_eval["win_rate_pct"],
+            "tb_hit_rate_pct": hold_eval["tb_hit_rate_pct"],
+            "coverage_80_pct": round(hold_eval["coverage_80"] * 100.0, 1),
+            "asaci_alpha_lo": hold_eval["asaci_lo"],
+            "asaci_alpha_hi": hold_eval["asaci_hi"],
+            "pinball_improvement": round(float(hold_gate["improvement"]), 5),
+            "bootstrap_p_value_clustered": round(float(hold_gate["p_value"]), 4),
+            "effective_clusters": int(hold_gate.get("effective_clusters", 0)),
+        },
         "rounds": [asdict(r) for r in round_logs],
     }
     artifact = {**core_payload, "artifact_sha256": _artifact_checksum(core_payload)}
@@ -883,14 +1213,26 @@ def load_verified_challenger_artifact(
         return None
 
 
-def download_historical_panel(period: str = "3y", *, extra_symbols: list[str] | None = None) -> tuple[pd.DataFrame, pd.Series | None]:
-    """Download free daily Close prices for BloomLite's equity universe + Brent crude via SSRF-safe yfinance."""
+def download_historical_panel(
+    period: str = "3y",
+    *,
+    extra_symbols: list[str] | None = None,
+    universe_tier: str = "core",
+) -> tuple[pd.DataFrame, pd.Series | None, pd.DataFrame | None, dict[str, pd.Series]]:
+    """Download free daily Close/Volume panel + Brent crude + SPY/^NSEI benchmarks via SSRF-safe yfinance."""
     import yfinance as yf  # type: ignore
 
-    eq_syms = [a.symbol for a in UNIVERSE if not a.symbol.startswith("^") and not a.symbol.endswith(("=F", "=X"))]
+    if universe_tier == "standard":
+        from app.screener.universe_loader import NIFTY_50_SEED, SP_100_SEED
+        eq_syms = [a.symbol for a in UNIVERSE if not a.symbol.startswith("^") and not a.symbol.endswith(("=F", "=X"))]
+        eq_syms.extend([s for s, _, _ in NIFTY_50_SEED])
+        eq_syms.extend([s for s, _, _ in SP_100_SEED])
+        eq_syms = list(dict.fromkeys(eq_syms))
+    else:
+        eq_syms = [a.symbol for a in UNIVERSE if not a.symbol.startswith("^") and not a.symbol.endswith(("=F", "=X"))]
     if extra_symbols:
         eq_syms = list(dict.fromkeys(eq_syms + extra_symbols))
-    all_syms = [*eq_syms, "BZ=F"]
+    all_syms = list(dict.fromkeys([*eq_syms, "BZ=F", "SPY", "^NSEI"]))
     raw = yf.download(
         tickers=" ".join(all_syms),
         period=period,
@@ -904,9 +1246,16 @@ def download_historical_panel(period: str = "3y", *, extra_symbols: list[str] | 
     if raw is None or raw.empty:
         raise RuntimeError("Yahoo Finance returned empty historical panel")
     closes = raw["Close"] if isinstance(raw.columns, pd.MultiIndex) else raw[["Close"]]
+    vols = raw["Volume"] if (isinstance(raw.columns, pd.MultiIndex) and "Volume" in raw.columns.get_level_values(0)) else None
     oil = closes["BZ=F"].dropna() if "BZ=F" in closes.columns else None
+    benchmarks: dict[str, pd.Series] = {}
+    if "SPY" in closes.columns:
+        benchmarks["US"] = closes["SPY"].dropna()
+    if "^NSEI" in closes.columns:
+        benchmarks["IN"] = closes["^NSEI"].dropna()
     eq_panel = closes[[c for c in eq_syms if c in closes.columns]].dropna(axis=1, how="all")
-    return eq_panel, oil
+    vol_panel = vols[[c for c in eq_panel.columns if c in vols.columns]] if vols is not None else None
+    return eq_panel, oil, vol_panel, benchmarks
 
 
 def _synthetic_demo_panel(days: int = 560, n_assets: int = 24, seed: int = 7) -> tuple[pd.DataFrame, pd.Series]:
@@ -928,10 +1277,13 @@ def _synthetic_demo_panel(days: int = 560, n_assets: int = 24, seed: int = 7) ->
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="BloomLite Recursive Self-Improvement Offline Trainer")
-    parser.add_argument("--period", default="3y", help="Yahoo historical lookback (e.g. 2y, 3y, 5y)")
-    parser.add_argument("--horizon", type=int, default=5, help="Forward return horizon in trading days")
+    parser.add_argument("--period", default="5y", help="Yahoo historical lookback (e.g. 3y, 5y, 10y)")
+    parser.add_argument("--horizon", type=int, default=10, help="Forward return horizon in trading days")
     parser.add_argument("--rounds", type=int, default=3, help="Recursive self-improvement iterations")
-    parser.add_argument("--train-frac", type=float, default=0.60, help="Chronological train split fraction")
+    parser.add_argument("--train-frac", type=float, default=0.50, help="Chronological train split fraction")
+    parser.add_argument("--universe", choices=("core", "standard"), default="core", help="Equity pool (core=41, standard=~139)")
+    parser.add_argument("--feature-set", choices=("ohlcv_8f", "swing_8f"), default="ohlcv_8f", help="Feature family")
+    parser.add_argument("--target", choices=("residual", "raw"), default="residual", help="Beta-adjusted residual or raw return target")
     parser.add_argument("--out", type=Path, help="Output JSON artifact path")
     parser.add_argument("--with-pit-fundamentals", action="store_true", help="Include point-in-time SEC XBRL, PEAD/SUE & oil-shock features")
     parser.add_argument("--market", choices=("ALL", "US", "IN"), default="ALL", help="Restrict training universe to one market pool")
@@ -939,16 +1291,20 @@ def main() -> None:
     args = parser.parse_args()
 
     output_path = args.out or artifact_path(
-        args.horizon, synthetic=args.offline_synthetic, pit=args.with_pit_fundamentals
+        args.horizon, synthetic=args.offline_synthetic, pit=args.with_pit_fundamentals, feature_set=args.feature_set
     )
+    if args.universe == "standard" and args.out is None:
+        output_path = output_path.with_stem(f"{output_path.stem}_std139")
     if args.market != "ALL" and args.out is None:
         output_path = output_path.with_stem(f"{output_path.stem}_{args.market.lower()}")
     xbrl_payloads: dict[str, dict[str, Any]] | None = None
     earnings_history: dict[str, list[tuple[str, float, float]]] | None = None
+    vol_panel: pd.DataFrame | None = None
+    benchmarks: dict[str, pd.Series] = {}
     if args.offline_synthetic:
         panel, oil = _synthetic_demo_panel()
     else:
-        panel, oil = download_historical_panel(args.period)
+        panel, oil, vol_panel, benchmarks = download_historical_panel(args.period, universe_tier=args.universe)
         if args.market == "IN":
             panel = panel[[c for c in panel.columns if str(c).endswith(".NS")]]
         elif args.market == "US":
@@ -964,29 +1320,45 @@ def main() -> None:
         rounds=args.rounds,
         train_frac=args.train_frac,
         oil_series=oil,
+        volume_panel=vol_panel,
+        benchmark_map=benchmarks,
         xbrl_payloads=xbrl_payloads,
         earnings_history=earnings_history,
         include_pit_fundamentals=args.with_pit_fundamentals,
+        feature_set=args.feature_set,
+        target_mode=args.target,
         output_path=output_path,
     )
 
-    print("\n=== BloomLite Recursive Self-Improvement Report ===")
-    print(f"Status:       {artifact['status']} ({artifact['feature_set']})")
+    hm = artifact["holdout_metrics"]
+    print("\n=== BloomLite Recursive Self-Improvement Report (v2.0) ===")
+    print(f"Status:       {artifact['status']} ({artifact['feature_set']}, target={artifact['target_mode']}, split={artifact['split_mode']})")
     print(f"Universe:     {artifact['universe_size']} symbols | Samples: {artifact['rebalance_samples_total']} (H={artifact['horizon_days']}d)")
+    print(f"Execution:    {artifact['execution_model']}")
     if args.with_pit_fundamentals:
         print(f"PIT Coverage: XBRL={artifact['pit_xbrl_symbols']} | Earnings={artifact['pit_earnings_symbols']}")
     print(f"Train Window: {artifact['train_period'][0]} -> {artifact['train_period'][1]}")
-    print(f"OOS Window:   {artifact['oos_test_period'][0]} -> {artifact['oos_test_period'][1]}")
+    print(f"Val Window:   {artifact['val_period'][0]} -> {artifact['val_period'][1]} ({artifact['effective_val_clusters']} clusters)")
+    print(f"Holdout Win:  {artifact['oos_test_period'][0]} -> {artifact['oos_test_period'][1]} ({artifact['effective_holdout_clusters']} clusters)")
     print(f"CPCV (6,2):   Mean IC={artifact['cpcv_mean_ic']:+.4f} | Positive splits={artifact['cpcv_positive_ratio']*100:.1f}%")
+    if artifact["sign_flipped_factors"]:
+        print(f"WARN Flipped: {artifact['sign_flipped_factors']}")
     print(f"Artifact:     {output_path} (sha256={artifact['artifact_sha256'][:16]}...)\n")
-    print("Round | Status           | Accept | MeanIC | ChampPB | ChalPB  | p-val  | Cov80% | NetSR  | DSR   | Scale(L/H)")
+    print("Round | Status           | Accept | ValIC  | ChampPB | ChalPB  | p-clust | Cov80% | NetSR  | DSR   | Scale(L/H)")
     for r in artifact["rounds"]:
         print(
             f"  {r['round_num']:>2}  | {r['status']:<16} | {r['accepted']!s:<6} | {r['mean_ic']:+.4f} | "
-            f"{r['champion_pinball']:.5f} | {r['challenger_pinball']:.5f} | {r['bootstrap_p_value']:.4f} | "
+            f"{r['champion_pinball']:.5f} | {r['challenger_pinball']:.5f} | {r['bootstrap_p_value']:.4f}  | "
             f"{r['coverage_80_pct']:>5.1f}% | {r['net_sharpe']:+.3f} | {r['deflated_sharpe_prob']:.3f} | "
             f"{r['scale_lo']:.2f}/{r['scale_hi']:.2f}"
         )
+    print(
+        f"\nUNTOUCHED HOLDOUT: IC={hm['mean_ic']:+.4f} (IR={hm['ic_ir']:+.3f}) | "
+        f"Combined NetSR={hm['net_sharpe']:+.3f} | US L/S={hm['us_ls_sharpe']:+.3f} | IN LongOnly={hm['in_long_only_sharpe']:+.3f} | "
+        f"Win={hm['win_rate_pct']:.1f}% | TB={hm['tb_hit_rate_pct']:.1f}% | Cov80={hm['coverage_80_pct']:.1f}% | "
+        f"p-clust={hm['bootstrap_p_value_clustered']:.4f} (N={hm['effective_clusters']})"
+    )
+    print(f"Tail Scale:   raw lo={artifact['selected_scale_lo']:.3f} (live safe floor={artifact['selected_scale_lo_safe']:.3f}) | hi={artifact['selected_scale_hi']:.3f}")
     print("\nSelected Weights:")
     for k, v in artifact["selected_weights"].items():
         print(f"  {k:<20}: {v:+.4f}")

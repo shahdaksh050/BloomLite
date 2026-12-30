@@ -9,6 +9,7 @@ import { CommandPalette } from "./CommandPalette";
 
 const NAV_ITEMS = [
   { href: "/", label: "Overview" },
+  { href: "/analyze", label: "Analyze" },
   { href: "/screener", label: "Screener" },
   { href: "/gods-eye", label: "Geopolitics" },
   { href: "/signals", label: "Signals" },

@@ -284,12 +284,15 @@ export default function PortfolioPage() {
 
       {/* Open Paper Positions */}
       <section className="terminal-panel overflow-hidden">
-        <div className="px-4 py-3 border-b border-[#23272f] flex items-center justify-between">
+        <div className="px-4 py-3 border-b border-[#23272f] flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-[13px] font-semibold text-[#eceef1]">Open Paper Positions ({data.open_positions.length})</h2>
-          <Link href="/signals" className="text-[11px] text-[#9aa1ac] hover:text-[#eceef1]">Browse signals →</Link>
+          <div className="flex items-center gap-3 text-[11px]">
+            <Link href="/analyze" className="text-[#6ee7b7] hover:underline font-medium">Analyze any ticker →</Link>
+            <Link href="/signals" className="text-[#9aa1ac] hover:text-[#eceef1]">Browse signals →</Link>
+          </div>
         </div>
         {data.open_positions.length === 0 ? (
-          <p className="p-4 text-xs text-[#9aa1ac]">No open paper positions yet. Click <strong>Paper Trade</strong> on any stock below or inside <Link href="/signals" className="underline text-[#eceef1]">Signals</Link>.</p>
+          <p className="p-4 text-xs text-[#9aa1ac]">No open paper positions yet. Use <Link href="/analyze" className="underline text-[#6ee7b7]">Master Analysis</Link> for any custom ticker or click <strong>Paper Trade</strong> on any stock below.</p>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-xs font-mono">
@@ -299,17 +302,28 @@ export default function PortfolioPage() {
                   <th className="px-2 py-2 text-left">Side</th>
                   <th className="px-2 py-2 text-right">Qty</th>
                   <th className="px-2 py-2 text-right">Entry</th>
-                  <th className="px-2 py-2 text-right">Last</th>
-                  <th className="px-2 py-2 text-right">Stop</th>
-                  <th className="px-2 py-2 text-right">Unrealized</th>
+                  <th className="px-2 py-2 text-right">Now</th>
+                  <th className="px-2 py-2 text-right">Stop-Loss</th>
+                  <th className="px-2 py-2 text-right">Target</th>
+                  <th className="px-2 py-2 text-center hidden md:table-cell">Stop → Target</th>
+                  <th className="px-2 py-2 text-right">P&amp;L</th>
                   <th className="px-4 py-2 text-right">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#1a1e25]">
-                {data.open_positions.map((p) => (
+                {data.open_positions.map((p) => {
+                  const stopPct = p.last_price > 0 ? ((p.stop_price - p.last_price) / p.last_price) * 100 : null;
+                  const tgtPct = p.target_price != null && p.last_price > 0 ? ((p.target_price - p.last_price) / p.last_price) * 100 : null;
+                  let posPct = 50;
+                  if (p.target_price != null && p.stop_price !== p.target_price) {
+                    const lo = Math.min(p.stop_price, p.target_price);
+                    const hi = Math.max(p.stop_price, p.target_price);
+                    posPct = Math.max(4, Math.min(96, ((p.last_price - lo) / Math.max(hi - lo, 1e-6)) * 100));
+                  }
+                  return (
                   <tr key={p.position_id}>
                     <td className="px-4 py-2.5 text-[#eceef1]">
-                      <Link href={`/stock/${encodeURIComponent(p.symbol)}`} className="hover:underline">{p.symbol}</Link>
+                      <Link href={`/analyze?symbol=${encodeURIComponent(p.symbol)}`} className="hover:underline font-semibold">{p.symbol}</Link>
                       {typeof p.days_to_next_earnings === "number" && p.days_to_next_earnings <= 14 && (
                         <span className="ml-1.5 text-[10px] text-[#fcd34d]">E:{p.days_to_next_earnings}d</span>
                       )}
@@ -318,7 +332,27 @@ export default function PortfolioPage() {
                     <td className="px-2 py-2.5 text-right">{p.qty}</td>
                     <td className="px-2 py-2.5 text-right">{p.avg_entry.toLocaleString()}</td>
                     <td className="px-2 py-2.5 text-right text-[#eceef1]">{p.last_price.toLocaleString()}</td>
-                    <td className="px-2 py-2.5 text-right text-[#9aa1ac]">{p.stop_price.toLocaleString()}</td>
+                    <td className="px-2 py-2.5 text-right text-[#fca5a5]">
+                      <div>{p.stop_price.toLocaleString()}</div>
+                      {stopPct != null && <div className="text-[10px] text-[#f87171]/80">{stopPct >= 0 ? "+" : ""}{stopPct.toFixed(1)}%</div>}
+                    </td>
+                    <td className="px-2 py-2.5 text-right text-[#6ee7b7]">
+                      {p.target_price != null ? (
+                        <>
+                          <div>{p.target_price.toLocaleString()}</div>
+                          {tgtPct != null && <div className="text-[10px] text-[#10b981]/80">{tgtPct >= 0 ? "+" : ""}{tgtPct.toFixed(1)}%</div>}
+                        </>
+                      ) : "—"}
+                    </td>
+                    <td className="px-2 py-2.5 hidden md:table-cell">
+                      {p.target_price != null ? (
+                        <div className="relative h-2 w-24 mx-auto rounded-full bg-[#1a1e25] overflow-hidden flex">
+                          <div className="h-full bg-[#e5484d]/45" style={{ width: `${posPct}%` }} />
+                          <div className="h-full bg-[#10b981]/45" style={{ width: `${100 - posPct}%` }} />
+                          <div className="absolute top-0 bottom-0 w-[2px] -ml-[1px] bg-[#eceef1]" style={{ left: `${posPct}%` }} />
+                        </div>
+                      ) : <span className="text-[#646b78]">—</span>}
+                    </td>
                     <td className={`px-2 py-2.5 text-right font-semibold ${p.unrealized_pnl >= 0 ? "text-[#10b981]" : "text-[#f87171]"}`}>
                       {p.unrealized_pnl >= 0 ? "+" : ""}{p.unrealized_pnl.toLocaleString()} ({p.unrealized_pnl_pct >= 0 ? "+" : ""}{p.unrealized_pnl_pct.toFixed(1)}%)
                     </td>
@@ -333,7 +367,8 @@ export default function PortfolioPage() {
                       </button>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

@@ -150,7 +150,9 @@ def _extract_annual_series(
             if val is None:
                 continue
             try:
-                year = int(end[:4])
+                end_dt = date.fromisoformat(end)
+                # 52/53-week retail/tech fiscal calendars ending Jan 1-15 belong to the prior calendar FY
+                year = end_dt.year - 1 if (end_dt.month == 1 and end_dt.day <= 15) else end_dt.year
             except ValueError:
                 continue
             prev = by_year.get(year)

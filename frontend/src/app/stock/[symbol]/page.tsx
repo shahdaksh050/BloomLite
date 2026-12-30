@@ -5,6 +5,7 @@ import { useParams } from "next/navigation";
 import { useFeed } from "@/lib/useFeed";
 import { ArrowLeft, Check, Copy } from "lucide-react";
 import { PaperTradeDrawer, type TradeDraft } from "@/components/PaperTradeDrawer";
+import { TradePlanLadder } from "@/components/TradePlanLadder";
 import { PricedInCard } from "@/components/PricedInCard";
 import { HedgeFinder } from "@/components/ResearchCalendar";
 import { useState } from "react";
@@ -83,6 +84,12 @@ export default function StockPage() {
             {copied ? "Copied" : "Copy"}
           </button>
           <Link
+            href={`/analyze?symbol=${encodeURIComponent(symbol)}`}
+            className="rounded-md border border-[#10b981]/40 bg-[#10b981]/10 hover:bg-[#10b981]/20 px-2.5 py-1 text-[11px] font-medium text-[#6ee7b7]"
+          >
+            Master Analysis
+          </Link>
+          <Link
             href={`/derivatives?symbol=${encodeURIComponent(symbol)}`}
             className="rounded-md border border-[#23272f] bg-[#111317] px-2.5 py-1 text-[11px] text-[#abb2bd] hover:text-[#eceef1]"
           >
@@ -120,10 +127,43 @@ export default function StockPage() {
         </div>
       </div>
 
+      {!data.quote.symbol.startsWith("^") && !data.quote.symbol.endsWith("=F") && !data.quote.symbol.endsWith("=X") && (() => {
+        const px = data.quote.price;
+        const isShort = data.signal?.action.includes("BEARISH") ?? false;
+        const stopPx = data.signal?.invalidation_price ?? Number((px * (isShort ? 1.06 : 0.94)).toFixed(2));
+        const tgtLow = data.signal?.target_band_low ?? null;
+        const tgtHigh = data.signal?.target_band_high ?? null;
+        const tgtMid = tgtLow != null && tgtHigh != null
+          ? Number(((tgtLow + tgtHigh) / 2).toFixed(2))
+          : data.signal?.expected_range_pct
+          ? Number((px * (1 + (isShort ? data.signal.expected_range_pct[0] : Math.max(4, data.signal.expected_range_pct[1])) / 100)).toFixed(2))
+          : Number((px * (isShort ? 0.88 : 1.12)).toFixed(2));
+        return (
+          <TradePlanLadder
+            symbol={data.quote.symbol}
+            currency={data.quote.currency}
+            side={isShort ? "SHORT" : "LONG"}
+            spot={px}
+            entryLow={data.signal?.entry_zone_low ?? Number((px * 0.992).toFixed(2))}
+            entryHigh={data.signal?.entry_zone_high ?? Number((px * 1.006).toFixed(2))}
+            stopPrice={stopPx}
+            targetLow={tgtLow}
+            targetMid={tgtMid}
+            targetHigh={tgtHigh}
+            netRr={data.signal?.risk_reward_ratio ?? null}
+            suggestedPct={data.signal?.suggested_position_pct ?? null}
+            horizonLabel={data.signal ? `${data.signal.horizon} plan` : "swing estimate"}
+            costBps={data.signal?.cost_round_trip_bps ?? null}
+            indiaCashWarning={isShort && data.quote.market === "IN"}
+            onPaperTrade={openPaperTrade}
+          />
+        );
+      })()}
+
       {data.signal && (
         <div className="terminal-panel p-4 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[13px] font-semibold text-[#eceef1]">Research Signal</span>
+            <span className="text-[13px] font-semibold text-[#eceef1]">Research Signal &amp; Reasoning</span>
             <SignalPill signal={data.signal} />
           </div>
           <SignalResearch signal={data.signal} />

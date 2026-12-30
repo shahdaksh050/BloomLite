@@ -19,7 +19,11 @@ COPY app ./app
 RUN uv sync --frozen --extra postgres --no-dev
 ENV PATH="/app/.venv/bin:$PATH"
 
-RUN mkdir -p /app/data/charts
+RUN groupadd --system appgroup && useradd --system --gid appgroup --home /app appuser \
+    && mkdir -p /app/data/charts \
+    && chown -R appuser:appgroup /app
+
+USER appuser
 
 EXPOSE 8000
 
