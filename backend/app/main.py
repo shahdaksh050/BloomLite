@@ -846,9 +846,9 @@ def signals(market: str | None = Query(None), action: str | None = Query(None)) 
 
 
 @app.get("/api/master-analysis/{symbol}")
-async def master_analysis(symbol: str) -> dict:
+async def master_analysis(symbol: str, mode: Literal["swing", "intraday"] = Query("swing")) -> dict:
     try:
-        return await build_master_analysis(hub, symbol)
+        return await build_master_analysis(hub, symbol, mode=mode)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except LookupError as exc:

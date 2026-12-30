@@ -108,7 +108,7 @@ export function TradePlanLadder({
             {fmt(stopPrice)} <span className="text-[10px] font-normal text-[#9aa1ac]">{currency}</span>
           </div>
           <div className="font-mono text-[10.5px] text-[#fca5a5] mt-0.5">
-            {stopPct != null ? `${stopPct >= 0 ? "+" : ""}${stopPct.toFixed(1)}% vs now` : "Exit if wrong"}
+            {stopPct != null ? `${stopPct >= 0 ? "+" : ""}${stopPct.toFixed(1)}% · max risk` : "Exit if wrong"}
           </div>
         </div>
 
@@ -128,7 +128,7 @@ export function TradePlanLadder({
             {fmt(effectiveTarget)} <span className="text-[10px] font-normal text-[#9aa1ac]">{currency}</span>
           </div>
           <div className="font-mono text-[10.5px] text-[#6ee7b7] mt-0.5">
-            {tgtPct != null ? `${tgtPct >= 0 ? "+" : ""}${tgtPct.toFixed(1)}% vs now` : "—"}
+            {tgtPct != null ? `${tgtPct >= 0 ? "+" : ""}${tgtPct.toFixed(1)}% goal` : "—"}
             {targetLow != null && targetHigh != null && (
               <span className="text-[#929ba9]"> ({fmt(targetLow)}–{fmt(targetHigh)})</span>
             )}

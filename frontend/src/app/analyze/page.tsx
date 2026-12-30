@@ -8,6 +8,7 @@ import {
   AlertTriangle,
   BarChart3,
   CheckCircle2,
+  Clock,
   Compass,
   Globe2,
   Layers,
@@ -15,11 +16,13 @@ import {
   Search,
   ShieldCheck,
   TrendingUp,
+  Zap,
 } from "lucide-react";
 import { Area, AreaChart, ResponsiveContainer, Tooltip, YAxis } from "recharts";
 import { apiGet } from "@/lib/api";
 import { TradePlanLadder } from "@/components/TradePlanLadder";
 import { PaperTradeDrawer, type TradeDraft } from "@/components/PaperTradeDrawer";
+import { SupportResistanceChart, type SupportResistanceData } from "@/components/SupportResistanceChart";
 
 interface MasterPillar {
   id: string;
@@ -30,7 +33,30 @@ interface MasterPillar {
   note: string;
 }
 
+interface IntradayMetrics {
+  available: boolean;
+  session_date?: string | null;
+  bars_count?: number;
+  vwap?: number;
+  vwap_dist_pct?: number;
+  vwap_state?: string;
+  orb_high?: number;
+  orb_low?: number;
+  orb_state?: string;
+  ema_9?: number;
+  ema_21?: number;
+  ema_bias?: string;
+  rsi_14?: number;
+  atr_5m_pct?: number;
+  session_high?: number;
+  session_low?: number;
+  session_change_pct?: number;
+  intraday_rvol?: number;
+  note?: string;
+}
+
 interface MasterAnalysis {
+  mode: "swing" | "intraday";
   symbol: string;
   company_name: string;
   market: "US" | "IN";
@@ -40,12 +66,15 @@ interface MasterAnalysis {
   in_core_universe: boolean;
   as_of_utc: string;
   freshness_label: string;
+  intraday_gate?: string | null;
   data_status: string;
   price: number;
   prev_close: number;
   change_pct: number;
   rvol: number;
   series: number[];
+  support_resistance: SupportResistanceData;
+  intraday: IntradayMetrics;
   master: {
     conviction: number;
     score: number;
@@ -127,9 +156,12 @@ function AnalyzeContent() {
   const router = useRouter();
   const params = useSearchParams();
   const initial = (params.get("symbol") || "NVDA").toUpperCase();
+  const initialMode: "swing" | "intraday" = params.get("mode") === "intraday" ? "intraday" : "swing";
 
   const [input, setInput] = useState(initial);
   const [activeSymbol, setActiveSymbol] = useState(initial);
+  const [mode, setMode] = useState<"swing" | "intraday">(initialMode);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [data, setData] = useState<MasterAnalysis | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
@@ -139,7 +171,7 @@ function AnalyzeContent() {
     let cancelled = false;
     setLoading(true);
     setErr("");
-    apiGet<MasterAnalysis>(`/api/master-analysis/${encodeURIComponent(activeSymbol)}`)
+    apiGet<MasterAnalysis>(`/api/master-analysis/${encodeURIComponent(activeSymbol)}?mode=${mode}`)
       .then((res) => {
         if (!cancelled) setData(res);
       })
@@ -155,20 +187,26 @@ function AnalyzeContent() {
     return () => {
       cancelled = true;
     };
-  }, [activeSymbol]);
+  }, [activeSymbol, mode, reloadNonce]);
 
   function handleSubmit(e: FormEvent) {
     e.preventDefault();
     const clean = input.trim().toUpperCase();
     if (!clean) return;
     setActiveSymbol(clean);
-    router.replace(`/analyze?symbol=${encodeURIComponent(clean)}`);
+    router.replace(`/analyze?symbol=${encodeURIComponent(clean)}&mode=${mode}`);
   }
 
   function pickSymbol(sym: string) {
     setInput(sym);
     setActiveSymbol(sym);
-    router.replace(`/analyze?symbol=${encodeURIComponent(sym)}`);
+    router.replace(`/analyze?symbol=${encodeURIComponent(sym)}&mode=${mode}`);
+  }
+
+  function switchMode(nextMode: "swing" | "intraday") {
+    if (nextMode === mode) return;
+    setMode(nextMode);
+    router.replace(`/analyze?symbol=${encodeURIComponent(activeSymbol)}&mode=${nextMode}`);
   }
 
   const openPaperTrade = () => {
@@ -206,10 +244,43 @@ function AnalyzeContent() {
               Type any US or India NSE ticker (add <span className="font-mono text-[#eceef1]">.NS</span> for India). Everything in BloomLite combines into one clear score and a complete Buy / Stop-Loss / Target plan.
             </p>
           </div>
-          <span className="inline-flex items-center gap-1.5 text-[11px] text-[#9aa1ac]">
-            <ShieldCheck className="h-3.5 w-3.5 text-[#10b981]" aria-hidden="true" />
-            Research only · Not financial advice
-          </span>
+          <div className="flex flex-wrap items-center gap-3">
+            {/* Master Mode Switch: Intraday vs Swing / Long-Term */}
+            <div
+              role="group"
+              aria-label="Analysis timeframe mode"
+              className="inline-flex rounded-lg border border-[#323844] bg-[#0a0b0d] p-1 text-xs"
+            >
+              <button
+                type="button"
+                onClick={() => switchMode("intraday")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 font-medium transition-colors cursor-pointer ${
+                  mode === "intraday"
+                    ? "bg-[#eab308] text-[#0a0b0d] font-semibold"
+                    : "text-[#9aa1ac] hover:text-[#eceef1]"
+                }`}
+              >
+                <Zap className="h-3.5 w-3.5" aria-hidden="true" />
+                Intraday (5m)
+              </button>
+              <button
+                type="button"
+                onClick={() => switchMode("swing")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 font-medium transition-colors cursor-pointer ${
+                  mode === "swing"
+                    ? "bg-[#eceef1] text-[#0a0b0d] font-semibold"
+                    : "text-[#9aa1ac] hover:text-[#eceef1]"
+                }`}
+              >
+                <Clock className="h-3.5 w-3.5" aria-hidden="true" />
+                Swing / Long-Term
+              </button>
+            </div>
+            <span className="inline-flex items-center gap-1.5 text-[11px] text-[#9aa1ac]">
+              <ShieldCheck className="h-3.5 w-3.5 text-[#10b981]" aria-hidden="true" />
+              Research only
+            </span>
+          </div>
         </div>
 
         <form onSubmit={handleSubmit} className="flex flex-col sm:flex-row gap-2.5">
@@ -260,12 +331,28 @@ function AnalyzeContent() {
       )}
 
       {!loading && err && (
-        <div role="alert" className="terminal-panel border-[#e5484d]/40 bg-[#e5484d]/[0.06] p-5 flex items-start gap-3 text-xs text-[#fca5a5]">
-          <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
-          <div>
-            <p className="font-semibold text-[#eceef1]">Could not analyze {activeSymbol}</p>
-            <p className="mt-1">{err}</p>
+        <div role="alert" className="terminal-panel border-[#e5484d]/40 bg-[#e5484d]/[0.06] p-5 flex flex-wrap items-center justify-between gap-3 text-xs text-[#fca5a5]">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+            <div>
+              <p className="font-semibold text-[#eceef1]">Could not analyze {activeSymbol}</p>
+              <p className="mt-1">{err}</p>
+            </div>
           </div>
+          <button
+            type="button"
+            onClick={() => setReloadNonce((n) => n + 1)}
+            className="rounded-md border border-[#e5484d]/40 bg-[#0a0b0d] px-3 py-1.5 text-[11px] font-medium text-[#eceef1] hover:border-[#fca5a5] cursor-pointer"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {!loading && data && data.data_status === "STALE" && (
+        <div role="status" className="rounded-md border border-[#e5484d]/35 bg-[#e5484d]/[0.07] px-4 py-2.5 flex items-center gap-2 text-xs text-[#fca5a5]">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span><strong>Stale Data Warning:</strong> Latest price bar for {data.symbol} is outdated. Verify with your broker before acting.</span>
         </div>
       )}
 
@@ -347,6 +434,15 @@ function AnalyzeContent() {
           </section>
 
           {/* Complete Visual Trade Plan (Stop-Loss, Entry Zone, Profit Target, R:R, Size) */}
+          {mode === "intraday" && (
+            <div className="rounded-md border border-[#eab308]/35 bg-[#eab308]/[0.06] px-4 py-2.5 flex items-center gap-2 text-xs text-[#fde047]">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>
+                <strong>Intraday Mode:</strong> Score and stops switch to 5-minute VWAP, Opening Range Breakout, and ATR levels. Public 5m data may be delayed — double-check your broker quote before placing same-day trades.
+              </span>
+            </div>
+          )}
+
           <TradePlanLadder
             symbol={data.symbol}
             currency={data.currency}
@@ -365,6 +461,48 @@ function AnalyzeContent() {
             indiaCashWarning={data.trade_plan.india_cash_warning}
             onPaperTrade={openPaperTrade}
           />
+
+          {/* Interactive Support & Resistance Chart (Adapts to Intraday 5m vs Daily 90D) */}
+          <SupportResistanceChart
+            symbol={data.symbol}
+            currency={data.currency}
+            mode={mode}
+            spot={data.price}
+            sr={data.support_resistance}
+            stopPrice={data.trade_plan.stop_loss_price}
+            targetPrice={data.trade_plan.target_mid}
+          />
+
+          {/* Intraday Pulse Card (shown when in Intraday mode) */}
+          {mode === "intraday" && data.intraday?.available && (
+            <section className="terminal-panel p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-[13.5px] font-semibold text-[#eceef1] flex items-center gap-2">
+                  <Zap className="h-4 w-4 text-[#eab308]" aria-hidden="true" />
+                  Intraday Pulse ({data.intraday.session_date || "Latest session"} · {data.intraday.bars_count} 5-min bars)
+                </h2>
+                <span className="text-[11px] font-mono text-[#9aa1ac]">
+                  Session Range: {fmtVal(data.intraday.session_low)} – {fmtVal(data.intraday.session_high)} {data.currency}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
+                {[
+                  ["Session VWAP", fmtVal(data.intraday.vwap), `${data.intraday.vwap_state === "ABOVE_VWAP" ? "Above" : "Below"} (${fmtVal(data.intraday.vwap_dist_pct, "%")})`],
+                  ["Opening Range (30m)", `${fmtVal(data.intraday.orb_low)}–${fmtVal(data.intraday.orb_high)}`, fmtVal(data.intraday.orb_state)],
+                  ["EMA 9 vs 21", `${fmtVal(data.intraday.ema_9)} / ${fmtVal(data.intraday.ema_21)}`, fmtVal(data.intraday.ema_bias)],
+                  ["Intraday RSI-14", fmtVal(data.intraday.rsi_14), Number(data.intraday.rsi_14) >= 70 ? "Overbought" : Number(data.intraday.rsi_14) <= 30 ? "Oversold" : "Balanced"],
+                  ["5-min Swing (ATR%)", fmtVal(data.intraday.atr_5m_pct, "%"), "Typical 5m move"],
+                  ["Intraday Vol Ratio", fmtVal(data.intraday.intraday_rvol, "×"), "Latest vs median bar"],
+                ].map(([title, value, sub]) => (
+                  <div key={title} className="rounded-md border border-[#1c2027] bg-[#0e1014] px-3 py-2">
+                    <div className="text-[10px] uppercase text-[#929ba9]">{title}</div>
+                    <div className="font-mono font-semibold text-[#eceef1] mt-0.5">{value}</div>
+                    <div className="text-[10px] text-[#9aa1ac] mt-0.5">{sub}</div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
 
           {/* Transparent Master Conviction Breakdown */}
           <section className="terminal-panel p-5 space-y-3">
